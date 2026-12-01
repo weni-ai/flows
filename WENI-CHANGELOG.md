@@ -1,3 +1,7 @@
+3.115.3
+----------
+* feat: update api gateway paths on endpoints, and updating new api gateway domain
+
 3.115.2
 ----------
 * feat: (security) update_contacts_fields accepts internal OIDC callers with can_communicate_internally, alongside JWT and Lambda, and auto-creates the back_in_stock_sku contact field.
