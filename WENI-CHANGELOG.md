@@ -1,3 +1,7 @@
+3.115.4
+----------
+* test: add timezone parity and HAML template compilation tests as a safety net for the Django 5.2 upgrade (stage 0)
+
 3.115.3
 ----------
 * feat: update api gateway paths on endpoints, and updating new api gateway domain
