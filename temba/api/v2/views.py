@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from rest_framework import generics, status, views
 from rest_framework.pagination import CursorPagination
-from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.reverse import reverse
@@ -27,6 +27,7 @@ from django.utils.translation import ugettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 
 from temba.api.models import APIToken, Resthook, ResthookSubscriber, WebHookEvent
+from temba.api.v2.broadcast_media import BroadcastMultiPartParser, payload_with_media, prepare_broadcast_request
 from temba.api.v2.broadcasts_statistics.views import BroadcastsStatisticsEndpoint
 from temba.api.v2.elasticsearch.views import ContactsElasticSearchEndpoint
 from temba.api.v2.pagination import FlowsPagination
@@ -47,6 +48,7 @@ from temba.api.v2.views_base import (
 from temba.archives.models import Archive
 from temba.campaigns.models import Campaign, CampaignEvent
 from temba.channels.models import Channel, ChannelEvent
+from temba.channels.usecases.message_error_logs import load_error_logs_by_message_id
 from temba.classifiers.models import Classifier
 from temba.contacts.models import URN, Contact, ContactField, ContactGroup, ContactGroupCount, ContactURN
 from temba.externals.models import ExternalService
@@ -114,6 +116,7 @@ from .serializers import (
     UserReadSerializer,
     WebHookEventReadSerializer,
     WhatsappBroadcastReadSerializer,
+    WhatsappBroadcastWithMediaWriteSerializer,
     WhatsappBroadcastWriteSerializer,
     WhatsappFlowReadSerializer,
     WorkspaceReadSerializer,
@@ -712,7 +715,7 @@ class BroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
 
 
 @method_decorator(transaction.non_atomic_requests, name="dispatch")
-@api_gateway_expose(alias="broadcasts", methods=["GET", "POST"])
+@api_gateway_expose(alias="api/v1/broadcasts", methods=["GET", "POST"])
 class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to send new whatsapp message broadcasts and list existing broadcasts in your account.
@@ -1100,6 +1103,47 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                 }
             }
         }
+
+    ## Sending media files
+
+    Instead of a link to a file, the file itself can be sent with the request, as `multipart/form-data` instead of JSON.
+    A request with `Content-Type: application/json` works exactly as described above. The multipart request has two
+    kinds of fields:
+
+      * **payload** - a text field with the JSON body described above, with the same fields and rules (exactly one)
+      * **files** - the files to send, one field for each, with at most 10 files (optional)
+
+    Each file is added to `msg.attachments` after the entries that `payload` already has there, and in the order the
+    `files` fields were sent. The order matters: the header of a template uses `attachments[0]` and the card N of a
+    carousel uses `attachments[N]`. The same file sent more than once in a request gets the same attachment each time.
+    The broadcast stores each attachment as `<type>:<url>`, with an unsigned URL of the file, which is signed when it
+    is sent.
+
+    The type of each file is detected from the bytes of the file. The name of the file and the content type that
+    were sent with it are not used, and a file of a type that is not allowed is rejected. These are the types that
+    are allowed, and the size that each file can have at most. All the files of a request together can have at most
+    100 MiB.
+
+      * **Images** - `image/jpeg`, `image/png`: 5 MiB
+      * **Stickers** - `image/webp`: 500 KiB
+      * **Video** - `video/mp4`, `video/3gpp`: 16 MiB
+      * **Audio** - `audio/aac`, `audio/amr`, `audio/mpeg`, `audio/mp4`, `audio/ogg`: 16 MiB
+      * **Documents** - `text/plain`, `application/pdf`, `application/msword` (.doc), `application/vnd.ms-excel` (.xls),
+        `application/vnd.ms-powerpoint` (.ppt) and the Office Open XML files (.docx, .xlsx, .pptx): 100 MiB
+
+    Example:
+
+        curl -X POST "https://<host>/api/v2/whatsapp_broadcasts.json" -H "Authorization: Token <api key>" -F 'payload={"urns": ["whatsapp:5561912345678"], "msg": {"text": "Black Friday", "attachments": ["image/png:https://example.com/a.png"]}}' -F 'files=@promo.jpg' -F 'files=@offer.pdf'
+
+    The broadcast above has `msg.attachments` with the PNG link, then `promo.jpg`, then `offer.pdf`.
+
+    The response is `201` with the broadcast, as for JSON, and:
+
+      * **400** - the request is not valid, and nothing was stored or sent. The errors are under **payload** (a message,
+        or the errors of the fields of the payload) or **files**, where each file is identified by its position in
+        `files`, starting at 0, and never by its name: `{"files": {"1": ["Unsupported file type: image/gif."]}}`.
+      * **503** - the storage of the files is not available at the moment, and no broadcast was created. The request can
+        be sent again: `{"detail": "Media storage temporarily unavailable"}`.
     """
 
     permission = "msgs.broadcast_api"
@@ -1110,6 +1154,27 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     write_with_transaction = False
     pagination_class = CreatedOnCursorPagination
     throttle_scope = "v2.broadcasts"
+
+    # the defaults of REST framework, with a multipart parser that rejects oversize requests with a 400
+    parser_classes = (JSONParser, FormParser, BroadcastMultiPartParser)
+
+    def get_write_serializer_class(self, instance, data, context):
+        """
+        JSON requests are handled exactly as always. A multipart request, with or without files, has its payload and
+        files read and validated here, and is handled by the serializer that also stores the files.
+        """
+        prepared = prepare_broadcast_request(self.request)
+        if not prepared.is_multipart:
+            return super().get_write_serializer_class(instance, data, context)
+
+        org = context["org"]
+        if not org:
+            raise InvalidQueryError("Organization not found")
+
+        context["inline_media"] = prepared.media
+        return WhatsappBroadcastWithMediaWriteSerializer(
+            instance=instance, data=payload_with_media(prepared, org), context=context
+        )
 
     def filter_queryset(self, queryset):
         org = self.get_org()
@@ -1213,9 +1278,21 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                         {
                             "name": "attachments",
                             "required": False,
-                            "help": 'The attachments to be sent. Ex: ["image/png:https://example.com/image.png"]',
+                            "help": (
+                                'The attachments to be sent. Ex: ["image/png:https://example.com/image.png"]. '
+                                "Files sent in files (multipart requests only) are added after these, in the order "
+                                "they were sent."
+                            ),
                         },
                     ],
+                },
+                {
+                    "name": "files",
+                    "required": False,
+                    "help": (
+                        "Multipart requests only, the explorer sends JSON: up to 10 files sent as multipart/form-data, "
+                        "with the rest of the fields above as a JSON object in a payload field. See Sending media files."
+                    ),
                 },
             ],
         }
@@ -1910,7 +1987,7 @@ class ClassifiersEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
-@api_gateway_expose(alias="contacts", methods=["GET", "POST", "DELETE"])
+@api_gateway_expose(alias="api/v1/contacts", methods=["GET", "POST", "DELETE"])
 class ContactsEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list, create, update and delete contacts in your account.
@@ -3072,7 +3149,7 @@ class DefinitionsEndpoint(BaseAPIView):
         }
 
 
-@api_gateway_expose(alias="contact-fields", methods=["GET", "POST"])
+@api_gateway_expose(alias="api/v1/contact-fields", methods=["GET", "POST"])
 class FieldsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list custom contact fields in your account.
@@ -3196,7 +3273,7 @@ class FieldsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
         }
 
 
-@api_gateway_expose(alias="automation-flows", methods=["GET"])
+@api_gateway_expose(alias="api/v1/automation-flows", methods=["GET"])
 class FlowsEndpoint(ListAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list flows in your account.
@@ -3908,7 +3985,7 @@ class MediaEndpoint(BaseAPIView):
         return Response(dict(), status=status.HTTP_400_BAD_REQUEST)
 
 
-@api_gateway_expose(alias="messages", methods=["GET"])
+@api_gateway_expose(alias="api/v1/messages", methods=["GET"])
 class MessagesEndpoint(ListAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list messages in your account.
@@ -3926,6 +4003,8 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
      * **direction** - the direction of the message (one of "incoming" or "outgoing").
      * **type** - the type of the message (one of "inbox", "flow", "ivr").
      * **status** - the status of the message (one of "initializing", "queued", "wired", "sent", "delivered", "handled", "errored", "failed", "resent").
+     * **failed_reason** - why the platform stopped the message before or outside the provider exchange (`suspended`, `looping`, `error_limit`, `too_old`, `no_destination`), or `null`. This value does not expire.
+     * **error_logs** - present only when `error_logs=true`. A list of channel logs for this message, newest first, when the message has at least one error log or its status is `failed` or `errored`. Otherwise `[]`. Logs are only available within the channel log retention window. Each item has `created_on`, `description`, `is_error`, `method`, `url`, `request`, `response`, `response_status`, and `elapsed_ms`. `Authorization` header values are replaced with `********`.
      * **visibility** - the visibility of the message (one of "visible", "archived" or "deleted")
      * **text** - the text of the message received (string). Note this is the logical view and the message may have been received as multiple physical messages.
      * **attachments** - the attachments on the message (array of objects).
@@ -3936,6 +4015,8 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
 
     You can also filter by `folder` where folder is one of `inbox`, `flows`, `archived`, `outbox`, `incoming`, `failed` or `sent`.
     Note that you cannot filter by more than one of `contact`, `folder`, `label` or `broadcast` at the same time.
+
+    Pass `error_logs=true` to include channel logs for messages that failed, errored, or have an error log. The default is off, and any value other than a recognized true (`true`, `1`, `yes`, `y`) leaves it off. With the parameter on, prefer a smaller page via `limit` because each log includes the raw request and response. Without the parameter the response is unchanged apart from `failed_reason`, and no channel logs are read.
 
     Without any parameters this endpoint will return all incoming and outgoing messages ordered by creation date.
 
@@ -3968,7 +4049,8 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
                 "labels": [{"name": "Important", "uuid": "5a4eb79e-1b1f-4ae3-8700-09384cca385f"}],
                 "created_on": "2016-01-06T15:33:00.813162Z",
                 "sent_on": "2016-01-06T15:35:03.675716Z",
-                "modified_on": "2016-01-06T15:35:03.675716Z"
+                "modified_on": "2016-01-06T15:35:03.675716Z",
+                "failed_reason": null
             },
             ...
         }
@@ -4075,6 +4157,23 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
         else:
             return self.filter_before_after(queryset, "created_on")
 
+    @property
+    def include_error_logs(self) -> bool:
+        return str_to_bool(self.request.query_params.get("error_logs", "false"))
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context["include_error_logs"] = self.include_error_logs
+        if self.include_error_logs:
+            context["error_logs_by_message_id"] = getattr(self, "_error_logs_by_message_id", {})
+        return context
+
+    def prepare_for_serialization(self, page, using: str):
+        if self.include_error_logs:
+            self._error_logs_by_message_id = load_error_logs_by_message_id(
+                page, self.request.user, self.get_org(), using
+            )
+
     @classmethod
     def get_read_explorer(cls):
         return {
@@ -4101,6 +4200,14 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
                     "help": "A folder name to filter by, one of: inbox, flows, archived, outbox, sent, incoming",
                 },
                 {"name": "label", "required": False, "help": "A label name or UUID to filter by, ex: Spam"},
+                {
+                    "name": "error_logs",
+                    "required": False,
+                    "help": (
+                        "Set to true to include channel logs for messages that failed, errored, or have an error "
+                        "log. Logs are only available within the channel log retention window. Prefer a smaller limit."
+                    ),
+                },
                 {
                     "name": "before",
                     "required": False,
@@ -4466,7 +4573,7 @@ class ResthookEventsEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
-@api_gateway_expose(alias="automation-flow-runs", methods=["GET"])
+@api_gateway_expose(alias="api/v1/automation-flow-runs", methods=["GET"])
 class RunsEndpoint(ListAPIMixin, BaseAPIView):
     """
     This endpoint allows you to fetch flow runs. A run represents a single contact's path through a flow and is created
@@ -4630,7 +4737,7 @@ class RunsEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
-@api_gateway_expose(alias="automation-flow-starts", methods=["GET", "POST"])
+@api_gateway_expose(alias="api/v1/automation-flow-starts", methods=["GET", "POST"])
 class FlowStartsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list manual flow starts in your account, and add or start contacts in a flow.
@@ -5654,7 +5761,7 @@ class EventsEndpoint(BaseAPIView):
         }
 
 
-@api_gateway_expose(alias="events", methods=["GET"])
+@api_gateway_expose(alias="api/v1/events", methods=["GET"])
 class EventsV2Endpoint(BaseAPIView):
     permission = "orgs.org_api"
 

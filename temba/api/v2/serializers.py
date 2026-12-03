@@ -8,6 +8,7 @@ import pycountry
 import pytz
 import regex
 from rest_framework import serializers
+from rest_framework.utils.serializer_helpers import ReturnDict
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -15,9 +16,11 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 
 from temba import mailroom
 from temba.api.models import Resthook, ResthookSubscriber, WebHookEvent
+from temba.api.v2.broadcast_media import MediaStorageUnavailable, report_media_storage_failure
 from temba.archives.models import Archive
 from temba.campaigns.models import Campaign, CampaignEvent
 from temba.channels.models import Channel, ChannelEvent
+from temba.channels.usecases.message_error_logs import failed_reason_for_api
 from temba.classifiers.models import Classifier
 from temba.contacts.models import Contact, ContactField, ContactGroup
 from temba.contacts.validators import clean_contact_name
@@ -29,6 +32,7 @@ from temba.mailroom import modifiers
 from temba.mailroom.client import MailroomException
 from temba.msgs.custom_data import normalize_custom_data_in_msg, validate_custom_data
 from temba.msgs.models import Attachment, Broadcast, Label, Msg
+from temba.msgs.usecases.broadcast_media import BroadcastMediaUnavailable, store_broadcast_media
 from temba.msgs.usecases.managed_trigger_group import (
     ContactResolutionError,
     GroupQuotaExceeded,
@@ -577,6 +581,36 @@ class WhatsappBroadcastWriteSerializer(WriteSerializer):
         on_transaction_commit(lambda: broadcast.send_async())
 
         return broadcast
+
+
+class WhatsappBroadcastWithMediaWriteSerializer(WhatsappBroadcastWriteSerializer):
+    """
+    The serializer of WhatsApp broadcasts sent as multipart/form-data, with or without files. It validates the same
+    payload by the same rules, which already has the canonical URL of each file in msg.attachments, and nests its errors
+    under "payload". Only save() stores the files, so nothing is uploaded for a request that doesn't validate, and it
+    does so before the broadcast is created, so a failure of the media storage creates no broadcast.
+
+    The files are given as the inline_media of the context. The parent, which the FastAPI bridge uses, is not changed.
+    """
+
+    @property
+    def errors(self):
+        errors = super().errors
+        if not errors:
+            return errors
+
+        return ReturnDict({"payload": dict(errors)}, serializer=self)
+
+    def save(self):
+        org = self.context["org"]
+
+        try:
+            store_broadcast_media(org, self.context.get("inline_media") or [])
+        except BroadcastMediaUnavailable as e:
+            report_media_storage_failure(self.context["request"], org, e, user=self.context.get("user"))
+            raise MediaStorageUnavailable() from e
+
+        return super().save()
 
 
 class ChannelEventReadSerializer(ReadSerializer):
@@ -1790,6 +1824,7 @@ class MsgReadSerializer(ReadSerializer):
     type = serializers.SerializerMethodField()
     attachments = serializers.SerializerMethodField()
     status = serializers.SerializerMethodField()
+    failed_reason = serializers.SerializerMethodField()
     archived = serializers.SerializerMethodField()
     visibility = serializers.SerializerMethodField()
     labels = fields.LabelField(many=True)
@@ -1797,6 +1832,7 @@ class MsgReadSerializer(ReadSerializer):
     created_on = serializers.DateTimeField(default_timezone=pytz.UTC)
     modified_on = serializers.DateTimeField(default_timezone=pytz.UTC)
     sent_on = serializers.DateTimeField(default_timezone=pytz.UTC)
+    error_logs = serializers.SerializerMethodField()
 
     def get_broadcast(self, obj):
         return obj.broadcast_id
@@ -1810,6 +1846,15 @@ class MsgReadSerializer(ReadSerializer):
     def get_status(self, obj):
         return self.STATUSES.get(obj.status)
 
+    def get_failed_reason(self, obj):
+        return failed_reason_for_api(obj)
+
+    def get_error_logs(self, obj):
+        logs = self.context.get("error_logs_by_message_id")
+        if not logs:
+            return []
+        return logs.get(obj.id, [])
+
     def get_attachments(self, obj):
         return [Attachment.parse(presign_attachment(a)).as_json() for a in obj.attachments or []]
 
@@ -1822,6 +1867,12 @@ class MsgReadSerializer(ReadSerializer):
     def get_visibility(self, obj):
         return self.VISIBILITIES.get(obj.visibility)
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not self.context.get("include_error_logs"):
+            data.pop("error_logs", None)
+        return data
+
     class Meta:
         model = Msg
         fields = (
@@ -1833,6 +1884,7 @@ class MsgReadSerializer(ReadSerializer):
             "direction",
             "type",
             "status",
+            "failed_reason",
             "archived",
             "visibility",
             "text",
@@ -1842,6 +1894,7 @@ class MsgReadSerializer(ReadSerializer):
             "sent_on",
             "modified_on",
             "media",
+            "error_logs",
         )
 
 
