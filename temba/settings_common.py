@@ -1559,10 +1559,7 @@ KONG_ADMIN_URL = os.environ.get("KONG_ADMIN_URL", default="http://kong-kong-admi
 KONG_URL_PREFIX = os.environ.get("KONG_URL_PREFIX", default="/flows")
 KONG_SERVICE = os.environ.get("KONG_SERVICE", default="flows-service")
 KONG_SERVICE_URL = os.environ.get("KONG_SERVICE_URL", default="https://flows.weni.ai")
-# Public gateway URL used by APIGatewayURLMiddleware to build pagination links; empty disables it.
-API_GATEWAY_PUBLIC_URL = os.environ.get(
-    "API_GATEWAY_PUBLIC_URL", default="http://kong-ee5ced57e497e24a.elb.us-east-1.amazonaws.com"
-)
+API_GATEWAY_PUBLIC_URL = os.environ.get("API_GATEWAY_PUBLIC_URL", default="https://cx.vtex.com")
 
 
 FLOW_PATH_RECENT_RUN_BATCH_SIZE = os.environ.get("FLOW_PATH_RECENT_RUN_BATCH_SIZE", default=50)

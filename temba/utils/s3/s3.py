@@ -4,7 +4,7 @@ from typing import Iterable, NamedTuple
 from urllib.parse import unquote, urlparse
 
 import boto3
-from botocore.config import Config
+from botocore.client import Config
 from storages.backends.s3 import S3Storage
 
 from django.conf import settings

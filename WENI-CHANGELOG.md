@@ -1,7 +1,19 @@
+3.115.3
+----------
+* feat: update api gateway paths on endpoints, and updating new api gateway domain
+
+3.115.2
+----------
+* feat: (security) update_contacts_fields accepts internal OIDC callers with can_communicate_internally, alongside JWT and Lambda, and auto-creates the back_in_stock_sku contact field.
+
+3.115.1
+----------
+* feat: Return default topic of generic ticketer in get departments endpoints
+
 3.115.0
 ----------
-* feat: validate Shopping Assistant components and support Idempotency-Key on internal messages stream endpoint
-* fix: security — scope internal messages stream to the module JWT project and declare an explicit permission (SEC-03)
+* feat: accept media files inline (multipart) on WhatsApp broadcasts, public and internal endpoints
+* feat: added feature to validate Shopping Assistant components and support Idempotency-Key on internal messages stream endpoint.
 
 3.114.0
 ----------
