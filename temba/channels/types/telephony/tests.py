@@ -12,11 +12,11 @@ from temba.tests import TembaTest
 
 from ...models import Channel
 from . import constants, manifests, provisioning
-from .type import TelephonyPSTNType
 from .fake_kubernetes import FakeKubernetes
 from .kubernetes_client import KubernetesForbidden
 from .reconciliation import run_reconciliation
 from .tests_provisioning import SECRET_NAME, SETTINGS
+from .type import TelephonyPSTNType
 
 TEST_ELEVENLABS_API_KEY = "test-el-api-key"
 TEST_ELEVENLABS_VOICE_ID = "test-el-voice-id"
