@@ -4,31 +4,44 @@ import uuid
 from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
+from wsgiref.util import setup_testing_defaults
 
 import jwt
 import sentry_sdk
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django_redis import get_redis_connection
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, RedisError
 from rest_framework import serializers
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
 
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import urlencode
 
 from temba.api.v2.internals.msgs.idempotency import (
+    CLAIM_IN_PROGRESS,
+    CLAIM_MISS,
     DONE_TTL_SECONDS,
     REDIS_KEY_PREFIX,
     SERVICE_UNAVAILABLE_ERROR,
     _redis_key,
+    claim,
     get_client,
+    release,
 )
+from temba.api.v2.internals.msgs.observability import bind_request_scope, scrub_stream_event
 from temba.api.v2.internals.msgs.permissions import ModuleJWTProjectScope
-from temba.api.v2.internals.msgs.serializers import StreamMsgField, validate_cta_url
+from temba.api.v2.internals.msgs.serializers import (
+    HeaderSerializer,
+    StreamMsgField,
+    _validate_component,
+    validate_cta_url,
+)
 from temba.api.v2.internals.msgs.views import FirstContactsPagination, MsgStreamView
 from temba.channels.models import Channel
 from temba.msgs.models import Msg, Protocol
@@ -1029,6 +1042,7 @@ class TestMsgStreamComponentsValidation(ModuleJWTTestMixin, TembaTest):
             ("footer not text", {"text": "a", "footer": 1}, ("footer",)),
             ("null cta", {"text": "a", "cta_message": None}, ("cta_message",)),
             ("bad interaction", {"text": "a", "interaction_type": "button"}, ("interaction_type",)),
+            ("interaction not text", {"text": "a", "interaction_type": 1}, ("interaction_type",)),
             (
                 "extra list key",
                 {"text": "a", "list_message": _list_message(foo="x")},
@@ -1080,6 +1094,8 @@ class TestMsgStreamComponentsValidation(ModuleJWTTestMixin, TembaTest):
             "https://loja.example/a b",
             "https://loja.example/á",
             "HTTPS://loja.example/a",
+            "https://loja.example/%ZZ",
+            "https://[",
         )
         for url in urls:
             with self.subTest(url=url):
@@ -1129,6 +1145,7 @@ class TestMsgStreamComponentsValidation(ModuleJWTTestMixin, TembaTest):
                 "list_message": _list_message(item_count=9.0, list_items=[{"uuid": "not-a-uuid", "title": "t"}]),
             },
             {"text": "a", "header": {"text": ""}, "footer": ""},
+            {"text": "a", "cta_message": {"display_text": "Abrir", "url": "https://loja.example/a%20b"}},
         ]
         for msg in accepted:
             with self.subTest(msg=list(msg)):
@@ -1148,9 +1165,76 @@ class TestStreamMsgFieldUnit(SimpleTestCase):
         value = {"list_message": _list_message(item_count=9.0)}
         self.assertEqual(field.run_validation(value), value)
         validate_cta_url("https://loja.example/a")
-        for url in ("HTTPS://loja.example/a", "https://", "https://loja.example/á"):
+        for url in (
+            "HTTPS://loja.example/a",
+            "https://",
+            "https://loja.example/á",
+            "https://loja.example/%ZZ",
+            "https://[",
+        ):
             with self.assertRaises(serializers.ValidationError):
                 validate_cta_url(url)
+        validate_cta_url("https://loja.example/a%20b")
+
+    def test_closed_serializer_and_unknown_component(self):
+        with patch.object(
+            serializers.Serializer, "to_internal_value", side_effect=serializers.ValidationError(["boom"])
+        ):
+            with self.assertRaises(serializers.ValidationError) as caught:
+                HeaderSerializer().to_internal_value({"type": "text"})
+        self.assertIn("non_field_errors", caught.exception.detail)
+        with self.assertRaises(KeyError):
+            _validate_component("nope", "x")
+
+    def test_scrub_stream_event_removes_content_from_every_shape(self):
+        secret = "ZXCOV" + "SECRET"
+        as_dict = {
+            "request": {"data": {"text": secret}, "url": "/stream"},
+            "exception": {"values": [{"stacktrace": {"frames": [{"vars": {"text": secret}}]}}]},
+            "threads": {"values": [{"stacktrace": {"frames": [{"vars": {"url": secret}}]}}]},
+            "breadcrumbs": {"values": [{"category": "query", "data": {"sql": secret}}, {"category": "info"}]},
+            "spans": [{"data": {"db.params": [secret]}}, {"data": None}],
+        }
+        scrub_stream_event(as_dict, None)
+        self.assertNotIn("data", as_dict["request"])
+        self.assertNotIn("vars", as_dict["exception"]["values"][0]["stacktrace"]["frames"][0])
+        self.assertNotIn("data", as_dict["breadcrumbs"]["values"][0])
+        self.assertNotIn("db.params", as_dict["spans"][0]["data"])
+
+        as_list = {"breadcrumbs": [{"category": "query", "data": {"sql": secret}}], "spans": []}
+        scrub_stream_event(as_list, None)
+        self.assertNotIn("data", as_list["breadcrumbs"][0])
+
+        untouched = {"request": "raw", "breadcrumbs": None, "spans": [{"op": "http"}]}
+        self.assertIs(scrub_stream_event(untouched, None), untouched)
+
+    def test_claim_recovers_when_the_key_disappears_and_release_swallows_redis_errors(self):
+        client = MagicMock()
+        client.set.side_effect = [None, True]
+        client.get.return_value = None
+        with patch("temba.api.v2.internals.msgs.idempotency.get_client", return_value=client):
+            state, ids = claim("project", "key", "hash")
+        self.assertEqual((state, ids), (CLAIM_MISS, None))
+
+        client = MagicMock()
+        client.set.side_effect = [None, None]
+        client.get.side_effect = [None, None]
+        with patch("temba.api.v2.internals.msgs.idempotency.get_client", return_value=client):
+            state, ids = claim("project", "key", "hash")
+        self.assertEqual((state, ids), (CLAIM_IN_PROGRESS, None))
+
+        client = MagicMock()
+        client.delete.side_effect = RedisError("down")
+        with patch("temba.api.v2.internals.msgs.idempotency.get_client", return_value=client):
+            with self.assertLogs("temba.api.v2.internals.msgs.idempotency", level="WARNING"):
+                release("project", "key")
+
+    def test_normalize_uuid_rejects_blank_and_invalid_values(self):
+        view = MsgStreamView()
+        self.assertIsNone(view._normalize_uuid(None))
+        self.assertIsNone(view._normalize_uuid(""))
+        self.assertIsNone(view._normalize_uuid("not-a-uuid"))
+        self.assertEqual(view._normalize_uuid(str(uuid.UUID(int=1))), str(uuid.UUID(int=1)))
 
 
 class TestMsgStreamIdempotency(ModuleJWTTestMixin, TembaTest):
@@ -1374,6 +1458,53 @@ class TestMsgStreamAuthz(ModuleJWTTestMixin, TembaTest):
         response = self.post_stream(invalid_body, self.jwt_headers(self.org.proj_uuid))
         self.assertEqual(response.status_code, 403)
 
+        both_claims = self.post_stream(
+            self.payload_for(self.component_msg()),
+            self.jwt_headers(self.org.proj_uuid, channel_uuid=self.channel.uuid),
+        )
+        self.assertEqual(both_claims.status_code, 201)
+
+        missing_channel = self.post_stream(
+            self.payload_for(self.component_msg()), self.jwt_headers(channel_uuid=uuid4())
+        )
+        self.assertEqual(missing_channel.status_code, 403)
+
+        bad_project_claim = self.post_stream(
+            self.payload_for(self.component_msg()), self.jwt_headers(project_uuid="not-a-uuid")
+        )
+        self.assertEqual(bad_project_claim.status_code, 403)
+
+        bad_channel_claim = self.post_stream(
+            self.payload_for(self.component_msg()), self.jwt_headers(channel_uuid="not-a-uuid")
+        )
+        self.assertEqual(bad_channel_claim.status_code, 403)
+
+        bad_channel_with_project = self.post_stream(
+            self.payload_for(self.component_msg()),
+            self.jwt_headers(self.org.proj_uuid, channel_uuid="not-a-uuid"),
+        )
+        self.assertEqual(bad_channel_with_project.status_code, 403)
+
+        request = MagicMock()
+        request.jwt_payload = {}
+        request.data = {}
+        self.assertFalse(ModuleJWTProjectScope().has_permission(request, None))
+
+        permission = ModuleJWTProjectScope()
+        with patch(
+            "temba.api.v2.internals.msgs.permissions.Channel.objects.filter", side_effect=ValidationError("bad uuid")
+        ):
+            self.assertIsNone(permission._active_channel("not-a-uuid"))
+            self.assertFalse(permission._channel_belongs_to_project("not-a-uuid", self.org.proj_uuid))
+
+        missing_project = {
+            "direction": "out",
+            "contact_uuid": str(self.contact.uuid),
+            "text": "hi",
+        }
+        response = self.post_stream(missing_project, self.jwt_headers(self.org.proj_uuid))
+        self.assertEqual(response.status_code, 400)
+
         headers = self.jwt_headers(self.org.proj_uuid)
         headers["HTTP_IDEMPOTENCY_KEY"] = "cross-tenant"
         response = self.post_stream(payload, headers)
@@ -1428,6 +1559,64 @@ class _MemoryTransport(sentry_sdk.transport.Transport):
             self.events.append(json.loads(raw))
 
 
+STREAM_SCOPE_TAGS = ("caller", "account_id", "user_id", "project_uuid", "channel_uuid", "correlation_id")
+
+
+def _event_tags(event):
+    tags = event.get("tags") or {}
+    return dict(tags) if isinstance(tags, list) else tags
+
+
+class TestStreamSentryProductionScope(SimpleTestCase):
+    """
+    bind_request_scope writes on the current scope and relies on DjangoIntegration giving each production request its
+    own: the integration runs WSGIHandler inside SentryWsgiMiddleware, which handles the request on a copy of the hub.
+    """
+
+    def test_wsgi_request_scope_is_discarded(self):
+        marker = "ZXWSGI" + uuid4().hex
+        transport = _MemoryTransport()
+        client = sentry_sdk.Client(
+            dsn="http://public@example.invalid/1",
+            transport=transport,
+            default_integrations=False,
+            auto_session_tracking=False,
+        )
+
+        def stream_app(environ, start_response):
+            bind_request_scope(project_uuid="project-1", channel_uuid="channel-1", correlation_id="corr-1")
+            sentry_sdk.capture_event({"message": "inside the request", "request": {"data": {"text": marker}}})
+            start_response("201 Created", [])
+            return [b""]
+
+        environ = {}
+        setup_testing_defaults(environ)
+
+        with sentry_sdk.Hub(client) as hub:
+            list(SentryWsgiMiddleware(stream_app)(environ, lambda status, headers: None))
+            outside_tags = dict(hub.scope._tags)
+            outside_processors = list(hub.scope._event_processors)
+
+        # the event raised in the request has the stream tags and went through the scrubbing
+        self.assertEqual(1, len(transport.events))
+        self.assertNotIn(marker, json.dumps(transport.events))
+        self.assertEqual(
+            {
+                "caller": "module_jwt",
+                "account_id": "none",
+                "user_id": "none",
+                "project_uuid": "project-1",
+                "channel_uuid": "channel-1",
+                "correlation_id": "corr-1",
+            },
+            {tag: _event_tags(transport.events[0]).get(tag) for tag in STREAM_SCOPE_TAGS},
+        )
+
+        # and nothing of it is left on the scope once the request is over
+        self.assertEqual({}, outside_tags)
+        self.assertNotIn(scrub_stream_event, outside_processors)
+
+
 class TestMsgStreamObservability(ModuleJWTTestMixin, TembaTest):
     def setUp(self):
         super().setUp()
@@ -1479,6 +1668,39 @@ class TestMsgStreamObservability(ModuleJWTTestMixin, TembaTest):
         self.assertEqual(tags.get("caller"), "module_jwt")
         self.assertEqual(tags.get("account_id"), "none")
         self.assertEqual(tags.get("user_id"), "none")
+
+    def test_stream_request_scope_does_not_leak(self):
+        hub = sentry_sdk.Hub.current
+        scope = hub.scope
+        tags_before = dict(scope._tags)
+        processors_before = list(scope._event_processors)
+        self.addCleanup(self._restore_scope, scope, tags_before, processors_before)
+
+        client = sentry_sdk.Client(
+            dsn="http://public@example.invalid/1", transport=_MemoryTransport(), default_integrations=False
+        )
+        previous = hub.client
+        hub.bind_client(client)
+        headers = self.jwt_headers(self.org.proj_uuid)
+        headers["HTTP_X_CORRELATION_ID"] = "corr-leak"
+        try:
+            response = self.post_stream(
+                self.payload_for(self.component_msg(), channel_uuid=str(self.channel.uuid)), headers
+            )
+        finally:
+            hub.bind_client(previous)
+
+        self.assertEqual(response.status_code, 201, response.content)
+        for tag in STREAM_SCOPE_TAGS:
+            self.assertNotIn(tag, scope._tags)
+        self.assertNotIn(scrub_stream_event, scope._event_processors)
+        self.assertEqual(tags_before, dict(scope._tags))
+        self.assertEqual(processors_before, list(scope._event_processors))
+
+    def _restore_scope(self, scope, tags, processors):
+        # puts back what this test found, so a failing run neither leaks into nor cleans up after other tests
+        scope._tags = dict(tags)
+        scope._event_processors = list(processors)
 
     def test_each_outcome_is_logged_without_content(self):
         marker = "ZXLOG" + uuid4().hex

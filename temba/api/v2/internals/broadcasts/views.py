@@ -105,16 +105,6 @@ class InternalWhatsappBroadcastsEndpoint(APIViewMixin, APIView):
         is_multipart = prepared.is_multipart
 
         data = dict(prepared.payload)
-        msg_payload = data.get("msg") or {}
-        print(
-            "[whatsapp broadcast api] ig_comment_id=%r ig_response_type=%r msg_keys=%s"
-            % (
-                msg_payload.get("ig_comment_id"),
-                msg_payload.get("ig_response_type"),
-                sorted(msg_payload.keys()),
-            ),
-            flush=True,
-        )
         if is_multipart:
             self.check_permissions_for_payload_project(request, data)
 
