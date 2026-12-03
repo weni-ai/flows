@@ -5,6 +5,7 @@ import os
 import random
 from collections import OrderedDict
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -22,7 +23,9 @@ from django.core import checks
 from django.core.management import call_command
 from django.db import connection, models
 from django.forms import ValidationError
-from django.template import Context, Template
+from django.template import Context, Template, engines
+from django.template.loader import get_template
+from django.template.utils import get_app_template_dirs
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone, translation
@@ -1756,6 +1759,50 @@ class TimezoneParityTest(TembaTest):
 
                 checked = [call.args[1:] for call in mock_check_project.call_args_list]
                 self._assert_expected(self.EXPECTED_LAYER_HOUR, (zone, now.isoformat()), checked)
+
+
+class HamlTemplatesCompileTest(TembaTest):
+    # template name -> reason, for templates that already fail to compile and must keep failing until fixed
+    KNOWN_BROKEN_TEMPLATES: dict[str, str] = {}
+
+    def _discover_haml_templates(self):
+        project_dir = Path(settings.PROJECT_DIR).resolve()
+        template_dirs = [Path(d) for d in engines["django"].engine.dirs] + [
+            Path(d) for d in get_app_template_dirs("templates") if Path(d).resolve().is_relative_to(project_dir)
+        ]
+
+        templates = {}
+        for template_dir in template_dirs:
+            if not template_dir.is_dir():
+                continue
+
+            for path in sorted(template_dir.rglob("*.haml")):
+                templates.setdefault(path.relative_to(template_dir).as_posix(), path.resolve())
+
+        return templates
+
+    def test_all_haml_templates_compile(self):
+        templates = self._discover_haml_templates()
+
+        self.assertIn("frame.haml", templates)
+        self.assertIn("includes/nav.haml", templates)
+
+        for name, path in sorted(templates.items()):
+            if name in self.KNOWN_BROKEN_TEMPLATES:
+                continue
+
+            with self.subTest(template=name):
+                try:
+                    template = get_template(name)
+                except Exception as e:
+                    self.fail(f"{type(e).__name__}: {e}")
+
+                self.assertEqual(path, Path(template.origin.name).resolve())
+
+        for name in self.KNOWN_BROKEN_TEMPLATES:
+            with self.subTest(template=name):
+                with self.assertRaises(Exception):
+                    get_template(name)
 
 
 class TemplateTagTest(TembaTest):
