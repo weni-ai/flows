@@ -53,7 +53,7 @@ A guarda junta o que já difere de `main` com o que ainda não está rastreado. 
 {
   git diff --name-only main
   git ls-files --others --exclude-standard
-} | sort -u | rg -v '^(specs/(024-django-5-2-upgrade|025-django-upgrade-stage0)/|\.specify/feature\.json|\.cursor/rules/specify-rules\.mdc)$'
+} | sort -u | rg -v '^(specs/(024-django-5-2-upgrade|025-django-upgrade-stage0)/|\.specify/feature\.json$|\.cursor/rules/specify-rules\.mdc$)'
 ```
 
 Esperado: só `temba/utils/tests.py`.

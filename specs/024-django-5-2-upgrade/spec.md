@@ -250,7 +250,7 @@ O time faz deploy do Flows no 5.2 (etapa 3). Telas smartmin e HAML, login, API, 
 
 **Gerais**
 
-- **FR-001**: Todo PR integrado em `main` MUST ter spec filha própria, e cada spec filha MUST ser entregue em exatamente um PR, com CI verde. Uma etapa de D-2 pode ter várias specs filhas. Nenhuma spec filha MUST misturar mudanças de etapas diferentes. A etapa só termina quando todas as suas specs filhas estiverem em produção nos três ambientes, cada uma com a sua entrada no `WENI-CHANGELOG.md` quando tiver mudança visível.
+- **FR-001**: Todo PR integrado em `main` MUST ter spec filha própria, e cada spec filha MUST ser entregue em exatamente um PR, com CI verde. Uma etapa de D-2 pode ter várias specs filhas. Nenhuma spec filha MUST misturar mudanças de etapas diferentes. A etapa só termina quando todas as suas specs filhas estiverem encerradas. Uma spec filha que muda runtime encerra em produção nos três ambientes, com a sua entrada no `WENI-CHANGELOG.md` quando tiver mudança visível. Uma spec só de testes, sem deploy funcional, encerra com o status `em main desde AAAA-MM-DD` (ver "Etapas e specs filhas").
 - **FR-002**: Nenhuma etapa MUST alterar payload, status ou cabeçalho de resposta de endpoint DRF ou FastAPI, configuração de canal lida pelo Courier ou evento do RabbitMQ (Principle IV).
 - **FR-003**: Nenhuma etapa MUST pular teste, acrescentar `# pragma: no cover` ou mudar asserção de comportamento. A única mudança de teste permitida é na forma de chamar APIs de teste do Django (por exemplo, a assinatura nova de `assertFormError`).
 - **FR-004**: Toda dependência atualizada MUST ser declarada em `pyproject.toml` e travada em `poetry.lock`, vir do PyPI ou de um índice aprovado e passar por checagem de vulnerabilidades conhecidas (Principle II).
