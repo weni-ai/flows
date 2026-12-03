@@ -22,17 +22,25 @@ from django.core import checks
 from django.core.management import call_command
 from django.db import connection, models
 from django.forms import ValidationError
-from django.test import TestCase, override_settings
+from django.template import Context, Template
+from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone, translation
 
 from celery.app.task import Task
 
 import temba.utils.analytics
-from temba.contacts.models import Contact, ExportContactsTask
+from temba.api.v2.internals.contacts.services import ContactDownloadByStatusService
+from temba.contacts.models import Contact, ContactImport, ExportContactsTask
 from temba.flows.models import Flow, FlowRun
+from temba.middleware import TimezoneMiddleware
+from temba.msgs.models import ExportMessagesTask, Msg, SystemLabel
+from temba.orgs.models import Org
+from temba.projects.usecases.project_update import update_project_config
+from temba.schedules.models import Schedule
 from temba.tests import TembaTest, matchers
 from temba.utils import json, sentry, uuid
+from temba.utils.datalake.layer_validation import previous_local_day_window, validate_layers
 from temba.utils.templatetags.temba import format_datetime
 
 from . import chunk_list, countries, format_number, languages, percentage, redact, sizeof_fmt, str_to_bool
@@ -252,6 +260,1502 @@ class TimezonesTest(TembaTest):
         # GMT and UTC give empty
         self.assertEqual("", timezone_to_country_code(pytz.timezone("GMT")))
         self.assertEqual("", timezone_to_country_code(pytz.timezone("UTC")))
+
+
+class TimezoneParityTest(TembaTest):
+    """
+    Pins the current timezone behaviour of every runtime conversion that uses a non-UTC timezone. Expected values are
+    literals captured from the current code and must never be recalculated here.
+    """
+
+    ZONES = ("UTC", "Africa/Kigali", "America/New_York", "Europe/Dublin", "America/Sao_Paulo")
+
+    ZONE_DATES = {
+        "UTC": ("2026-03-08", "2026-11-01"),
+        "Africa/Kigali": ("2026-03-08", "2026-11-01"),
+        "America/New_York": ("2026-03-08", "2026-11-01"),
+        "Europe/Dublin": ("2026-03-29", "2026-10-25"),
+        "America/Sao_Paulo": ("2018-11-04", "2026-11-04"),
+    }
+
+    REFERENCE_INSTANTS = {
+        ("UTC", "2026-03-08"): datetime.datetime(2026, 3, 8, 3, 0, tzinfo=datetime.timezone.utc),
+        ("UTC", "2026-11-01"): datetime.datetime(2026, 11, 1, 3, 0, tzinfo=datetime.timezone.utc),
+        ("Africa/Kigali", "2026-03-08"): datetime.datetime(2026, 3, 8, 3, 0, tzinfo=datetime.timezone.utc),
+        ("Africa/Kigali", "2026-11-01"): datetime.datetime(2026, 11, 1, 3, 0, tzinfo=datetime.timezone.utc),
+        ("America/New_York", "2026-03-08"): datetime.datetime(2026, 3, 8, 7, 0, tzinfo=datetime.timezone.utc),
+        ("America/New_York", "2026-11-01"): datetime.datetime(2026, 11, 1, 6, 0, tzinfo=datetime.timezone.utc),
+        ("Europe/Dublin", "2026-03-29"): datetime.datetime(2026, 3, 29, 1, 0, tzinfo=datetime.timezone.utc),
+        ("Europe/Dublin", "2026-10-25"): datetime.datetime(2026, 10, 25, 1, 0, tzinfo=datetime.timezone.utc),
+        ("America/Sao_Paulo", "2018-11-04"): datetime.datetime(2018, 11, 4, 3, 0, tzinfo=datetime.timezone.utc),
+        ("America/Sao_Paulo", "2026-11-04"): datetime.datetime(2026, 11, 4, 3, 0, tzinfo=datetime.timezone.utc),
+    }
+
+    # local times that don't exist or are ambiguous on the transition date
+    SPECIAL_LOCAL_TIMES = {
+        ("America/New_York", "2026-03-08"): (2, 30),
+        ("America/New_York", "2026-11-01"): (1, 30),
+        ("Europe/Dublin", "2026-03-29"): (1, 30),
+        ("Europe/Dublin", "2026-10-25"): (1, 30),
+        ("America/Sao_Paulo", "2018-11-04"): (0, 30),
+    }
+    REGULAR_LOCAL_TIME = (9, 0)
+
+    PARITY_FORMAT = "%Y-%m-%d %H:%M:%S %z"
+    DATE_FORMATS = (Org.DATE_FORMAT_DAY_FIRST, Org.DATE_FORMAT_MONTH_FIRST, Org.DATE_FORMAT_YEAR_FIRST)
+
+    WEEKLY_REPEAT_DAYS = {
+        "2026-03-08": "U",
+        "2026-11-01": "U",
+        "2026-03-29": "U",
+        "2026-10-25": "U",
+        "2018-11-04": "U",
+        "2026-11-04": "W",
+    }
+
+    # the instant the local clock reads the case's local time on the start day, which is before the transition
+    SCHEDULE_STARTS = {
+        ("UTC", "2026-03-08", "D", "09:00"): datetime.datetime(2026, 3, 7, 9, 0, tzinfo=datetime.timezone.utc),
+        ("UTC", "2026-03-08", "W", "09:00"): datetime.datetime(2026, 3, 1, 9, 0, tzinfo=datetime.timezone.utc),
+        ("UTC", "2026-03-08", "M", "09:00"): datetime.datetime(2026, 2, 8, 9, 0, tzinfo=datetime.timezone.utc),
+        ("UTC", "2026-11-01", "D", "09:00"): datetime.datetime(2026, 10, 31, 9, 0, tzinfo=datetime.timezone.utc),
+        ("UTC", "2026-11-01", "W", "09:00"): datetime.datetime(2026, 10, 25, 9, 0, tzinfo=datetime.timezone.utc),
+        ("UTC", "2026-11-01", "M", "09:00"): datetime.datetime(2026, 10, 1, 9, 0, tzinfo=datetime.timezone.utc),
+        ("Africa/Kigali", "2026-03-08", "D", "09:00"): datetime.datetime(
+            2026, 3, 7, 7, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Africa/Kigali", "2026-03-08", "W", "09:00"): datetime.datetime(
+            2026, 3, 1, 7, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Africa/Kigali", "2026-03-08", "M", "09:00"): datetime.datetime(
+            2026, 2, 8, 7, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Africa/Kigali", "2026-11-01", "D", "09:00"): datetime.datetime(
+            2026, 10, 31, 7, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Africa/Kigali", "2026-11-01", "W", "09:00"): datetime.datetime(
+            2026, 10, 25, 7, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Africa/Kigali", "2026-11-01", "M", "09:00"): datetime.datetime(
+            2026, 10, 1, 7, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-03-08", "D", "09:00"): datetime.datetime(
+            2026, 3, 7, 14, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-03-08", "W", "09:00"): datetime.datetime(
+            2026, 3, 1, 14, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-03-08", "M", "09:00"): datetime.datetime(
+            2026, 2, 8, 14, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-03-08", "D", "02:30"): datetime.datetime(
+            2026, 3, 7, 7, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-03-08", "W", "02:30"): datetime.datetime(
+            2026, 3, 1, 7, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-03-08", "M", "02:30"): datetime.datetime(
+            2026, 2, 8, 7, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-11-01", "D", "09:00"): datetime.datetime(
+            2026, 10, 31, 13, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-11-01", "W", "09:00"): datetime.datetime(
+            2026, 10, 25, 13, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-11-01", "M", "09:00"): datetime.datetime(
+            2026, 10, 1, 13, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-11-01", "D", "01:30"): datetime.datetime(
+            2026, 10, 31, 5, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-11-01", "W", "01:30"): datetime.datetime(
+            2026, 10, 25, 5, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/New_York", "2026-11-01", "M", "01:30"): datetime.datetime(
+            2026, 10, 1, 5, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-03-29", "D", "09:00"): datetime.datetime(
+            2026, 3, 28, 9, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-03-29", "W", "09:00"): datetime.datetime(
+            2026, 3, 22, 9, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-03-29", "M", "09:00"): datetime.datetime(
+            2026, 1, 29, 9, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-03-29", "D", "01:30"): datetime.datetime(
+            2026, 3, 28, 1, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-03-29", "W", "01:30"): datetime.datetime(
+            2026, 3, 22, 1, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-03-29", "M", "01:30"): datetime.datetime(
+            2026, 1, 29, 1, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-10-25", "D", "09:00"): datetime.datetime(
+            2026, 10, 24, 8, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-10-25", "W", "09:00"): datetime.datetime(
+            2026, 10, 18, 8, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-10-25", "M", "09:00"): datetime.datetime(
+            2026, 9, 25, 8, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-10-25", "D", "01:30"): datetime.datetime(
+            2026, 10, 24, 0, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-10-25", "W", "01:30"): datetime.datetime(
+            2026, 10, 18, 0, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("Europe/Dublin", "2026-10-25", "M", "01:30"): datetime.datetime(
+            2026, 9, 25, 0, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "D", "09:00"): datetime.datetime(
+            2018, 11, 3, 12, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "W", "09:00"): datetime.datetime(
+            2018, 10, 28, 12, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "M", "09:00"): datetime.datetime(
+            2018, 10, 4, 12, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "D", "00:30"): datetime.datetime(
+            2018, 11, 3, 3, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "W", "00:30"): datetime.datetime(
+            2018, 10, 28, 3, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "M", "00:30"): datetime.datetime(
+            2018, 10, 4, 3, 30, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2026-11-04", "D", "09:00"): datetime.datetime(
+            2026, 11, 3, 12, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2026-11-04", "W", "09:00"): datetime.datetime(
+            2026, 10, 28, 12, 0, tzinfo=datetime.timezone.utc
+        ),
+        ("America/Sao_Paulo", "2026-11-04", "M", "09:00"): datetime.datetime(
+            2026, 10, 4, 12, 0, tzinfo=datetime.timezone.utc
+        ),
+    }
+
+    # for each date, one instant whose local hour is the validation hour and one whose local hour isn't
+    LAYER_HOUR_INSTANTS = (
+        ("UTC", datetime.datetime(2026, 3, 8, 2, 0, tzinfo=datetime.timezone.utc)),
+        ("UTC", datetime.datetime(2026, 3, 8, 3, 0, tzinfo=datetime.timezone.utc)),
+        ("Africa/Kigali", datetime.datetime(2026, 3, 8, 0, 0, tzinfo=datetime.timezone.utc)),
+        ("Africa/Kigali", datetime.datetime(2026, 3, 8, 1, 0, tzinfo=datetime.timezone.utc)),
+        ("America/New_York", datetime.datetime(2026, 3, 9, 6, 0, tzinfo=datetime.timezone.utc)),
+        ("America/New_York", datetime.datetime(2026, 3, 8, 7, 30, tzinfo=datetime.timezone.utc)),
+        ("America/New_York", datetime.datetime(2026, 11, 1, 7, 0, tzinfo=datetime.timezone.utc)),
+        ("America/New_York", datetime.datetime(2026, 11, 1, 5, 30, tzinfo=datetime.timezone.utc)),
+        ("Europe/Dublin", datetime.datetime(2026, 3, 29, 1, 0, tzinfo=datetime.timezone.utc)),
+        ("Europe/Dublin", datetime.datetime(2026, 3, 29, 0, 30, tzinfo=datetime.timezone.utc)),
+        ("Europe/Dublin", datetime.datetime(2026, 10, 25, 2, 0, tzinfo=datetime.timezone.utc)),
+        ("Europe/Dublin", datetime.datetime(2026, 10, 25, 0, 30, tzinfo=datetime.timezone.utc)),
+        ("America/Sao_Paulo", datetime.datetime(2018, 11, 4, 4, 0, tzinfo=datetime.timezone.utc)),
+        ("America/Sao_Paulo", datetime.datetime(2018, 11, 4, 3, 30, tzinfo=datetime.timezone.utc)),
+        ("America/Sao_Paulo", datetime.datetime(2026, 11, 4, 5, 0, tzinfo=datetime.timezone.utc)),
+        ("America/Sao_Paulo", datetime.datetime(2026, 11, 4, 6, 0, tzinfo=datetime.timezone.utc)),
+    )
+
+    EXPECTED_SCHEDULES = {
+        ("UTC", "2026-03-08", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T09:00:00+00:00", "2026-03-08T09:00:00+00:00"),
+                ("2026-03-09T09:00:00+00:00", "2026-03-09T09:00:00+00:00"),
+                ("2026-03-10T09:00:00+00:00", "2026-03-10T09:00:00+00:00"),
+            ],
+        },
+        ("UTC", "2026-03-08", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-03-08T09:00:00+00:00", "2026-03-08T09:00:00+00:00"),
+                ("2026-03-15T09:00:00+00:00", "2026-03-15T09:00:00+00:00"),
+                ("2026-03-22T09:00:00+00:00", "2026-03-22T09:00:00+00:00"),
+            ],
+        },
+        ("UTC", "2026-03-08", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 8,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T09:00:00+00:00", "2026-03-08T09:00:00+00:00"),
+                ("2026-04-08T09:00:00+00:00", "2026-04-08T09:00:00+00:00"),
+                ("2026-05-08T09:00:00+00:00", "2026-05-08T09:00:00+00:00"),
+            ],
+        },
+        ("UTC", "2026-11-01", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T09:00:00+00:00", "2026-11-01T09:00:00+00:00"),
+                ("2026-11-02T09:00:00+00:00", "2026-11-02T09:00:00+00:00"),
+                ("2026-11-03T09:00:00+00:00", "2026-11-03T09:00:00+00:00"),
+            ],
+        },
+        ("UTC", "2026-11-01", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-11-01T09:00:00+00:00", "2026-11-01T09:00:00+00:00"),
+                ("2026-11-08T09:00:00+00:00", "2026-11-08T09:00:00+00:00"),
+                ("2026-11-15T09:00:00+00:00", "2026-11-15T09:00:00+00:00"),
+            ],
+        },
+        ("UTC", "2026-11-01", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 1,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T09:00:00+00:00", "2026-11-01T09:00:00+00:00"),
+                ("2026-12-01T09:00:00+00:00", "2026-12-01T09:00:00+00:00"),
+                ("2027-01-01T09:00:00+00:00", "2027-01-01T09:00:00+00:00"),
+            ],
+        },
+        ("Africa/Kigali", "2026-03-08", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T07:00:00+00:00", "2026-03-08T09:00:00+02:00"),
+                ("2026-03-09T07:00:00+00:00", "2026-03-09T09:00:00+02:00"),
+                ("2026-03-10T07:00:00+00:00", "2026-03-10T09:00:00+02:00"),
+            ],
+        },
+        ("Africa/Kigali", "2026-03-08", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-03-08T07:00:00+00:00", "2026-03-08T09:00:00+02:00"),
+                ("2026-03-15T07:00:00+00:00", "2026-03-15T09:00:00+02:00"),
+                ("2026-03-22T07:00:00+00:00", "2026-03-22T09:00:00+02:00"),
+            ],
+        },
+        ("Africa/Kigali", "2026-03-08", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 8,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T07:00:00+00:00", "2026-03-08T09:00:00+02:00"),
+                ("2026-04-08T07:00:00+00:00", "2026-04-08T09:00:00+02:00"),
+                ("2026-05-08T07:00:00+00:00", "2026-05-08T09:00:00+02:00"),
+            ],
+        },
+        ("Africa/Kigali", "2026-11-01", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T07:00:00+00:00", "2026-11-01T09:00:00+02:00"),
+                ("2026-11-02T07:00:00+00:00", "2026-11-02T09:00:00+02:00"),
+                ("2026-11-03T07:00:00+00:00", "2026-11-03T09:00:00+02:00"),
+            ],
+        },
+        ("Africa/Kigali", "2026-11-01", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-11-01T07:00:00+00:00", "2026-11-01T09:00:00+02:00"),
+                ("2026-11-08T07:00:00+00:00", "2026-11-08T09:00:00+02:00"),
+                ("2026-11-15T07:00:00+00:00", "2026-11-15T09:00:00+02:00"),
+            ],
+        },
+        ("Africa/Kigali", "2026-11-01", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 1,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T07:00:00+00:00", "2026-11-01T09:00:00+02:00"),
+                ("2026-12-01T07:00:00+00:00", "2026-12-01T09:00:00+02:00"),
+                ("2027-01-01T07:00:00+00:00", "2027-01-01T09:00:00+02:00"),
+            ],
+        },
+        ("America/New_York", "2026-03-08", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T13:00:00+00:00", "2026-03-08T09:00:00-04:00"),
+                ("2026-03-09T13:00:00+00:00", "2026-03-09T09:00:00-04:00"),
+                ("2026-03-10T13:00:00+00:00", "2026-03-10T09:00:00-04:00"),
+            ],
+        },
+        ("America/New_York", "2026-03-08", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-03-08T13:00:00+00:00", "2026-03-08T09:00:00-04:00"),
+                ("2026-03-15T13:00:00+00:00", "2026-03-15T09:00:00-04:00"),
+                ("2026-03-22T13:00:00+00:00", "2026-03-22T09:00:00-04:00"),
+            ],
+        },
+        ("America/New_York", "2026-03-08", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 8,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T13:00:00+00:00", "2026-03-08T09:00:00-04:00"),
+                ("2026-04-08T13:00:00+00:00", "2026-04-08T09:00:00-04:00"),
+                ("2026-05-08T13:00:00+00:00", "2026-05-08T09:00:00-04:00"),
+            ],
+        },
+        ("America/New_York", "2026-03-08", "D", "02:30"): {
+            "repeat_hour_of_day": 2,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T06:30:00+00:00", "2026-03-08T01:30:00-05:00"),
+                ("2026-03-08T07:30:00+00:00", "2026-03-08T03:30:00-04:00"),
+                ("2026-03-09T06:30:00+00:00", "2026-03-09T02:30:00-04:00"),
+            ],
+        },
+        ("America/New_York", "2026-03-08", "W", "02:30"): {
+            "repeat_hour_of_day": 2,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-03-08T06:30:00+00:00", "2026-03-08T01:30:00-05:00"),
+                ("2026-03-08T07:30:00+00:00", "2026-03-08T03:30:00-04:00"),
+                ("2026-03-15T06:30:00+00:00", "2026-03-15T02:30:00-04:00"),
+            ],
+        },
+        ("America/New_York", "2026-03-08", "M", "02:30"): {
+            "repeat_hour_of_day": 2,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": 8,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-08T06:30:00+00:00", "2026-03-08T01:30:00-05:00"),
+                ("2026-04-08T06:30:00+00:00", "2026-04-08T02:30:00-04:00"),
+                ("2026-05-08T06:30:00+00:00", "2026-05-08T02:30:00-04:00"),
+            ],
+        },
+        ("America/New_York", "2026-11-01", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T14:00:00+00:00", "2026-11-01T09:00:00-05:00"),
+                ("2026-11-02T14:00:00+00:00", "2026-11-02T09:00:00-05:00"),
+                ("2026-11-03T14:00:00+00:00", "2026-11-03T09:00:00-05:00"),
+            ],
+        },
+        ("America/New_York", "2026-11-01", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-11-01T14:00:00+00:00", "2026-11-01T09:00:00-05:00"),
+                ("2026-11-08T14:00:00+00:00", "2026-11-08T09:00:00-05:00"),
+                ("2026-11-15T14:00:00+00:00", "2026-11-15T09:00:00-05:00"),
+            ],
+        },
+        ("America/New_York", "2026-11-01", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 1,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T14:00:00+00:00", "2026-11-01T09:00:00-05:00"),
+                ("2026-12-01T14:00:00+00:00", "2026-12-01T09:00:00-05:00"),
+                ("2027-01-01T14:00:00+00:00", "2027-01-01T09:00:00-05:00"),
+            ],
+        },
+        ("America/New_York", "2026-11-01", "D", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T05:30:00+00:00", "2026-11-01T01:30:00-04:00"),
+                ("2026-11-02T06:30:00+00:00", "2026-11-02T01:30:00-05:00"),
+                ("2026-11-03T06:30:00+00:00", "2026-11-03T01:30:00-05:00"),
+            ],
+        },
+        ("America/New_York", "2026-11-01", "W", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-11-01T05:30:00+00:00", "2026-11-01T01:30:00-04:00"),
+                ("2026-11-08T06:30:00+00:00", "2026-11-08T01:30:00-05:00"),
+                ("2026-11-15T06:30:00+00:00", "2026-11-15T01:30:00-05:00"),
+            ],
+        },
+        ("America/New_York", "2026-11-01", "M", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": 1,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-01T05:30:00+00:00", "2026-11-01T01:30:00-04:00"),
+                ("2026-12-01T06:30:00+00:00", "2026-12-01T01:30:00-05:00"),
+                ("2027-01-01T06:30:00+00:00", "2027-01-01T01:30:00-05:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-03-29", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-29T08:00:00+00:00", "2026-03-29T09:00:00+01:00"),
+                ("2026-03-30T08:00:00+00:00", "2026-03-30T09:00:00+01:00"),
+                ("2026-03-31T08:00:00+00:00", "2026-03-31T09:00:00+01:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-03-29", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-03-29T08:00:00+00:00", "2026-03-29T09:00:00+01:00"),
+                ("2026-04-05T08:00:00+00:00", "2026-04-05T09:00:00+01:00"),
+                ("2026-04-12T08:00:00+00:00", "2026-04-12T09:00:00+01:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-03-29", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 29,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-02-28T09:00:00+00:00", "2026-02-28T09:00:00+00:00"),
+                ("2026-03-29T09:00:00+00:00", "2026-03-29T10:00:00+01:00"),
+                ("2026-04-29T08:00:00+00:00", "2026-04-29T09:00:00+01:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-03-29", "D", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-03-29T00:30:00+00:00", "2026-03-29T00:30:00+00:00"),
+                ("2026-03-29T01:30:00+00:00", "2026-03-29T02:30:00+01:00"),
+                ("2026-03-30T00:30:00+00:00", "2026-03-30T01:30:00+01:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-03-29", "W", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-03-29T00:30:00+00:00", "2026-03-29T00:30:00+00:00"),
+                ("2026-03-29T01:30:00+00:00", "2026-03-29T02:30:00+01:00"),
+                ("2026-04-05T00:30:00+00:00", "2026-04-05T01:30:00+01:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-03-29", "M", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": 29,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-02-28T01:30:00+00:00", "2026-02-28T01:30:00+00:00"),
+                ("2026-03-29T01:30:00+00:00", "2026-03-29T02:30:00+01:00"),
+                ("2026-04-29T00:30:00+00:00", "2026-04-29T01:30:00+01:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-10-25", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-10-25T09:00:00+00:00", "2026-10-25T09:00:00+00:00"),
+                ("2026-10-26T09:00:00+00:00", "2026-10-26T09:00:00+00:00"),
+                ("2026-10-27T09:00:00+00:00", "2026-10-27T09:00:00+00:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-10-25", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-10-25T09:00:00+00:00", "2026-10-25T09:00:00+00:00"),
+                ("2026-11-01T09:00:00+00:00", "2026-11-01T09:00:00+00:00"),
+                ("2026-11-08T09:00:00+00:00", "2026-11-08T09:00:00+00:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-10-25", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 25,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-10-25T09:00:00+00:00", "2026-10-25T09:00:00+00:00"),
+                ("2026-11-25T09:00:00+00:00", "2026-11-25T09:00:00+00:00"),
+                ("2026-12-25T09:00:00+00:00", "2026-12-25T09:00:00+00:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-10-25", "D", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-10-25T00:30:00+00:00", "2026-10-25T01:30:00+01:00"),
+                ("2026-10-26T01:30:00+00:00", "2026-10-26T01:30:00+00:00"),
+                ("2026-10-27T01:30:00+00:00", "2026-10-27T01:30:00+00:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-10-25", "W", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2026-10-25T00:30:00+00:00", "2026-10-25T01:30:00+01:00"),
+                ("2026-11-01T01:30:00+00:00", "2026-11-01T01:30:00+00:00"),
+                ("2026-11-08T01:30:00+00:00", "2026-11-08T01:30:00+00:00"),
+            ],
+        },
+        ("Europe/Dublin", "2026-10-25", "M", "01:30"): {
+            "repeat_hour_of_day": 1,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": 25,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-10-25T00:30:00+00:00", "2026-10-25T01:30:00+01:00"),
+                ("2026-11-25T01:30:00+00:00", "2026-11-25T01:30:00+00:00"),
+                ("2026-12-25T01:30:00+00:00", "2026-12-25T01:30:00+00:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2018-11-04", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2018-11-04T11:00:00+00:00", "2018-11-04T09:00:00-02:00"),
+                ("2018-11-05T11:00:00+00:00", "2018-11-05T09:00:00-02:00"),
+                ("2018-11-06T11:00:00+00:00", "2018-11-06T09:00:00-02:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2018-11-04", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2018-11-04T11:00:00+00:00", "2018-11-04T09:00:00-02:00"),
+                ("2018-11-11T11:00:00+00:00", "2018-11-11T09:00:00-02:00"),
+                ("2018-11-18T11:00:00+00:00", "2018-11-18T09:00:00-02:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2018-11-04", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 4,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2018-11-04T11:00:00+00:00", "2018-11-04T09:00:00-02:00"),
+                ("2018-12-04T11:00:00+00:00", "2018-12-04T09:00:00-02:00"),
+                ("2019-01-04T11:00:00+00:00", "2019-01-04T09:00:00-02:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2018-11-04", "D", "00:30"): {
+            "repeat_hour_of_day": 0,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2018-11-04T02:30:00+00:00", "2018-11-03T23:30:00-03:00"),
+                ("2018-11-05T02:30:00+00:00", "2018-11-05T00:30:00-02:00"),
+                ("2018-11-06T02:30:00+00:00", "2018-11-06T00:30:00-02:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2018-11-04", "W", "00:30"): {
+            "repeat_hour_of_day": 0,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "U",
+            "fires": [
+                ("2018-11-11T02:30:00+00:00", "2018-11-11T00:30:00-02:00"),
+                ("2018-11-18T02:30:00+00:00", "2018-11-18T00:30:00-02:00"),
+                ("2018-11-25T02:30:00+00:00", "2018-11-25T00:30:00-02:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2018-11-04", "M", "00:30"): {
+            "repeat_hour_of_day": 0,
+            "repeat_minute_of_hour": 30,
+            "repeat_day_of_month": 4,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2018-11-04T02:30:00+00:00", "2018-11-03T23:30:00-03:00"),
+                ("2018-11-04T03:30:00+00:00", "2018-11-04T01:30:00-02:00"),
+                ("2018-12-04T02:30:00+00:00", "2018-12-04T00:30:00-02:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2026-11-04", "D", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-04T12:00:00+00:00", "2026-11-04T09:00:00-03:00"),
+                ("2026-11-05T12:00:00+00:00", "2026-11-05T09:00:00-03:00"),
+                ("2026-11-06T12:00:00+00:00", "2026-11-06T09:00:00-03:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2026-11-04", "W", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": None,
+            "repeat_days_of_week": "W",
+            "fires": [
+                ("2026-11-04T12:00:00+00:00", "2026-11-04T09:00:00-03:00"),
+                ("2026-11-11T12:00:00+00:00", "2026-11-11T09:00:00-03:00"),
+                ("2026-11-18T12:00:00+00:00", "2026-11-18T09:00:00-03:00"),
+            ],
+        },
+        ("America/Sao_Paulo", "2026-11-04", "M", "09:00"): {
+            "repeat_hour_of_day": 9,
+            "repeat_minute_of_hour": 0,
+            "repeat_day_of_month": 4,
+            "repeat_days_of_week": None,
+            "fires": [
+                ("2026-11-04T12:00:00+00:00", "2026-11-04T09:00:00-03:00"),
+                ("2026-12-04T12:00:00+00:00", "2026-12-04T09:00:00-03:00"),
+                ("2027-01-04T12:00:00+00:00", "2027-01-04T09:00:00-03:00"),
+            ],
+        },
+    }
+    EXPECTED_EXPORT_ROWS = {
+        ("UTC", "2026-03-08"): [
+            (datetime.datetime(2026, 3, 8, 0, 0), "first"),
+            (datetime.datetime(2026, 3, 8, 23, 59, 59), "last"),
+        ],
+        ("UTC", "2026-11-01"): [
+            (datetime.datetime(2026, 11, 1, 0, 0), "first"),
+            (datetime.datetime(2026, 11, 1, 23, 59, 59), "last"),
+        ],
+        ("Africa/Kigali", "2026-03-08"): [
+            (datetime.datetime(2026, 3, 8, 0, 0), "first"),
+            (datetime.datetime(2026, 3, 8, 23, 59, 59), "last"),
+        ],
+        ("Africa/Kigali", "2026-11-01"): [
+            (datetime.datetime(2026, 11, 1, 0, 0), "first"),
+            (datetime.datetime(2026, 11, 1, 23, 59, 59), "last"),
+        ],
+        ("America/New_York", "2026-03-08"): [
+            (datetime.datetime(2026, 3, 8, 0, 0), "first"),
+            (datetime.datetime(2026, 3, 8, 23, 59, 59), "last"),
+        ],
+        ("America/New_York", "2026-11-01"): [
+            (datetime.datetime(2026, 11, 1, 0, 0), "first"),
+            (datetime.datetime(2026, 11, 1, 23, 59, 59), "last"),
+        ],
+        ("Europe/Dublin", "2026-03-29"): [
+            (datetime.datetime(2026, 3, 29, 0, 0), "first"),
+            (datetime.datetime(2026, 3, 29, 23, 59, 59), "last"),
+        ],
+        ("Europe/Dublin", "2026-10-25"): [
+            (datetime.datetime(2026, 10, 25, 0, 0), "first"),
+            (datetime.datetime(2026, 10, 25, 23, 59, 59), "last"),
+        ],
+        ("America/Sao_Paulo", "2018-11-04"): [
+            (datetime.datetime(2018, 11, 4, 1, 0), "first"),
+            (datetime.datetime(2018, 11, 4, 23, 59, 59), "last"),
+        ],
+        ("America/Sao_Paulo", "2026-11-04"): [
+            (datetime.datetime(2026, 11, 4, 0, 0), "first"),
+            (datetime.datetime(2026, 11, 4, 23, 59, 59), "last"),
+        ],
+    }
+    EXPECTED_IMPORT_VALUES = {
+        ("UTC", "2026-03-08", "09:00"): "2026-03-08T09:00:00+00:00",
+        ("UTC", "2026-11-01", "09:00"): "2026-11-01T09:00:00+00:00",
+        ("Africa/Kigali", "2026-03-08", "09:00"): "2026-03-08T09:00:00+02:00",
+        ("Africa/Kigali", "2026-11-01", "09:00"): "2026-11-01T09:00:00+02:00",
+        ("America/New_York", "2026-03-08", "09:00"): "2026-03-08T09:00:00-04:00",
+        ("America/New_York", "2026-03-08", "02:30"): "2026-03-08T02:30:00-05:00",
+        ("America/New_York", "2026-11-01", "09:00"): "2026-11-01T09:00:00-05:00",
+        ("America/New_York", "2026-11-01", "01:30"): "2026-11-01T01:30:00-05:00",
+        ("Europe/Dublin", "2026-03-29", "09:00"): "2026-03-29T09:00:00+01:00",
+        ("Europe/Dublin", "2026-03-29", "01:30"): "2026-03-29T01:30:00+00:00",
+        ("Europe/Dublin", "2026-10-25", "09:00"): "2026-10-25T09:00:00+00:00",
+        ("Europe/Dublin", "2026-10-25", "01:30"): "2026-10-25T01:30:00+01:00",
+        ("America/Sao_Paulo", "2018-11-04", "09:00"): "2018-11-04T09:00:00-02:00",
+        ("America/Sao_Paulo", "2018-11-04", "00:30"): "2018-11-04T00:30:00-03:00",
+        ("America/Sao_Paulo", "2026-11-04", "09:00"): "2026-11-04T09:00:00-03:00",
+        "aware": "2026-03-08T09:00:00+00:00",
+        "date": "2026-03-08",
+        "naive": "2026-03-08T09:00:00",
+    }
+    EXPECTED_DATETIME_STR = {
+        ("UTC", "2026-03-08"): ("2026-03-08 00:00:00 +0000", "2026-03-08 02:30:00 +0000", "2026-03-08 03:30:00 +0000"),
+        ("UTC", "2026-11-01"): ("2026-11-01 00:00:00 +0000", "2026-11-01 02:30:00 +0000", "2026-11-01 03:30:00 +0000"),
+        ("Africa/Kigali", "2026-03-08"): (
+            "2026-03-08 00:00:00 +0200",
+            "2026-03-08 04:30:00 +0200",
+            "2026-03-08 05:30:00 +0200",
+        ),
+        ("Africa/Kigali", "2026-11-01"): (
+            "2026-11-01 00:00:00 +0200",
+            "2026-11-01 04:30:00 +0200",
+            "2026-11-01 05:30:00 +0200",
+        ),
+        ("America/New_York", "2026-03-08"): (
+            "2026-03-08 00:00:00 -0500",
+            "2026-03-08 01:30:00 -0500",
+            "2026-03-08 03:30:00 -0400",
+        ),
+        ("America/New_York", "2026-11-01"): (
+            "2026-11-01 00:00:00 -0400",
+            "2026-11-01 01:30:00 -0400",
+            "2026-11-01 01:30:00 -0500",
+        ),
+        ("Europe/Dublin", "2026-03-29"): (
+            "2026-03-29 00:00:00 +0000",
+            "2026-03-29 00:30:00 +0000",
+            "2026-03-29 02:30:00 +0100",
+        ),
+        ("Europe/Dublin", "2026-10-25"): (
+            "2026-10-25 00:00:00 +0100",
+            "2026-10-25 01:30:00 +0100",
+            "2026-10-25 01:30:00 +0000",
+        ),
+        ("America/Sao_Paulo", "2018-11-04"): (
+            "2018-11-04 01:00:00 -0200",
+            "2018-11-03 23:30:00 -0300",
+            "2018-11-04 01:30:00 -0200",
+        ),
+        ("America/Sao_Paulo", "2026-11-04"): (
+            "2026-11-04 00:00:00 -0300",
+            "2026-11-03 23:30:00 -0300",
+            "2026-11-04 00:30:00 -0300",
+        ),
+    }
+    EXPECTED_DAY_WINDOWS = {
+        ("UTC", "2026-03-08"): (datetime.date(2026, 3, 8), "2026-03-08T00:00:00Z", "2026-03-08T23:59:59Z"),
+        ("UTC", "2026-11-01"): (datetime.date(2026, 11, 1), "2026-11-01T00:00:00Z", "2026-11-01T23:59:59Z"),
+        ("Africa/Kigali", "2026-03-08"): (datetime.date(2026, 3, 8), "2026-03-07T22:00:00Z", "2026-03-08T21:59:59Z"),
+        ("Africa/Kigali", "2026-11-01"): (datetime.date(2026, 11, 1), "2026-10-31T22:00:00Z", "2026-11-01T21:59:59Z"),
+        ("America/New_York", "2026-03-08"): (
+            datetime.date(2026, 3, 8),
+            "2026-03-08T05:00:00Z",
+            "2026-03-09T03:59:59Z",
+        ),
+        ("America/New_York", "2026-11-01"): (
+            datetime.date(2026, 11, 1),
+            "2026-11-01T04:00:00Z",
+            "2026-11-02T04:59:59Z",
+        ),
+        ("Europe/Dublin", "2026-03-29"): (datetime.date(2026, 3, 29), "2026-03-29T00:00:00Z", "2026-03-29T22:59:59Z"),
+        ("Europe/Dublin", "2026-10-25"): (datetime.date(2026, 10, 25), "2026-10-24T23:00:00Z", "2026-10-25T23:59:59Z"),
+        ("America/Sao_Paulo", "2018-11-04"): (
+            datetime.date(2018, 11, 4),
+            "2018-11-04T03:00:00Z",
+            "2018-11-05T01:59:59Z",
+        ),
+        ("America/Sao_Paulo", "2026-11-04"): (
+            datetime.date(2026, 11, 4),
+            "2026-11-04T03:00:00Z",
+            "2026-11-05T02:59:59Z",
+        ),
+    }
+    EXPECTED_SHORT_DATETIME = {
+        ("UTC", "2026-03-08", "D"): ("02:30", "03:30", "7 Mar"),
+        ("UTC", "2026-03-08", "M"): ("2:30 am", "3:30 am", "Mar 7"),
+        ("UTC", "2026-03-08", "Y"): ("02:30", "03:30", "Mar 7"),
+        ("UTC", "2026-11-01", "D"): ("02:30", "03:30", "31 Oct"),
+        ("UTC", "2026-11-01", "M"): ("2:30 am", "3:30 am", "Oct 31"),
+        ("UTC", "2026-11-01", "Y"): ("02:30", "03:30", "Oct 31"),
+        ("Africa/Kigali", "2026-03-08", "D"): ("04:30", "05:30", "7 Mar"),
+        ("Africa/Kigali", "2026-03-08", "M"): ("4:30 am", "5:30 am", "Mar 7"),
+        ("Africa/Kigali", "2026-03-08", "Y"): ("04:30", "05:30", "Mar 7"),
+        ("Africa/Kigali", "2026-11-01", "D"): ("04:30", "05:30", "31 Oct"),
+        ("Africa/Kigali", "2026-11-01", "M"): ("4:30 am", "5:30 am", "Oct 31"),
+        ("Africa/Kigali", "2026-11-01", "Y"): ("04:30", "05:30", "Oct 31"),
+        ("America/New_York", "2026-03-08", "D"): ("01:30", "03:30", "7 Mar"),
+        ("America/New_York", "2026-03-08", "M"): ("1:30 am", "3:30 am", "Mar 7"),
+        ("America/New_York", "2026-03-08", "Y"): ("01:30", "03:30", "Mar 7"),
+        ("America/New_York", "2026-11-01", "D"): ("01:30", "01:30", "31 Oct"),
+        ("America/New_York", "2026-11-01", "M"): ("1:30 am", "1:30 am", "Oct 31"),
+        ("America/New_York", "2026-11-01", "Y"): ("01:30", "01:30", "Oct 31"),
+        ("Europe/Dublin", "2026-03-29", "D"): ("00:30", "02:30", "28 Mar"),
+        ("Europe/Dublin", "2026-03-29", "M"): ("12:30 am", "2:30 am", "Mar 28"),
+        ("Europe/Dublin", "2026-03-29", "Y"): ("00:30", "02:30", "Mar 28"),
+        ("Europe/Dublin", "2026-10-25", "D"): ("01:30", "01:30", "24 Oct"),
+        ("Europe/Dublin", "2026-10-25", "M"): ("1:30 am", "1:30 am", "Oct 24"),
+        ("Europe/Dublin", "2026-10-25", "Y"): ("01:30", "01:30", "Oct 24"),
+        ("America/Sao_Paulo", "2018-11-04", "D"): ("23:30", "01:30", "3 Nov"),
+        ("America/Sao_Paulo", "2018-11-04", "M"): ("11:30 pm", "1:30 am", "Nov 3"),
+        ("America/Sao_Paulo", "2018-11-04", "Y"): ("23:30", "01:30", "Nov 3"),
+        ("America/Sao_Paulo", "2026-11-04", "D"): ("23:30", "00:30", "3 Nov"),
+        ("America/Sao_Paulo", "2026-11-04", "M"): ("11:30 pm", "12:30 am", "Nov 3"),
+        ("America/Sao_Paulo", "2026-11-04", "Y"): ("23:30", "00:30", "Nov 3"),
+        ("America/Sao_Paulo", "other year", "D"): "3/11/18",
+        ("America/Sao_Paulo", "other year", "M"): "11/3/18",
+        ("America/Sao_Paulo", "other year", "Y"): "2018/11/3",
+    }
+    EXPECTED_GRANT = {
+        "UTC": ("D", "UTC"),
+        "Africa/Kigali": ("D", "Africa/Kigali"),
+        "America/New_York": ("M", "America/New_York"),
+        "Europe/Dublin": ("D", "Europe/Dublin"),
+        "America/Sao_Paulo": ("D", "America/Sao_Paulo"),
+    }
+    EXPECTED_CHOICES_COUNT = 433
+    EXPECTED_COUNTRY_CODES = {
+        "UTC": "",
+        "Africa/Kigali": "RW",
+        "America/New_York": "US",
+        "Europe/Dublin": "IE",
+        "America/Sao_Paulo": "BR",
+    }
+    EXPECTED_FORMAT_DATETIME = {
+        ("UTC", "2026-03-08", "D"): ("08-03-2026 02:30", "08-03-2026 02:30", "08-03-2026 03:30", "08-03-2026 03:30"),
+        ("UTC", "2026-03-08", "M"): ("03-08-2026 02:30", "03-08-2026 02:30", "03-08-2026 03:30", "03-08-2026 03:30"),
+        ("UTC", "2026-03-08", "Y"): ("2026-03-08 02:30", "2026-03-08 02:30", "2026-03-08 03:30", "2026-03-08 03:30"),
+        ("UTC", "2026-11-01", "D"): ("01-11-2026 02:30", "01-11-2026 02:30", "01-11-2026 03:30", "01-11-2026 03:30"),
+        ("UTC", "2026-11-01", "M"): ("11-01-2026 02:30", "11-01-2026 02:30", "11-01-2026 03:30", "11-01-2026 03:30"),
+        ("UTC", "2026-11-01", "Y"): ("2026-11-01 02:30", "2026-11-01 02:30", "2026-11-01 03:30", "2026-11-01 03:30"),
+        ("UTC", "seconds"): ("2026-03-08 03:00:00", "2026-03-08 03:00:00"),
+        ("Africa/Kigali", "2026-03-08", "D"): (
+            "08-03-2026 04:30",
+            "08-03-2026 04:30",
+            "08-03-2026 05:30",
+            "08-03-2026 05:30",
+        ),
+        ("Africa/Kigali", "2026-03-08", "M"): (
+            "03-08-2026 04:30",
+            "03-08-2026 04:30",
+            "03-08-2026 05:30",
+            "03-08-2026 05:30",
+        ),
+        ("Africa/Kigali", "2026-03-08", "Y"): (
+            "2026-03-08 04:30",
+            "2026-03-08 04:30",
+            "2026-03-08 05:30",
+            "2026-03-08 05:30",
+        ),
+        ("Africa/Kigali", "2026-11-01", "D"): (
+            "01-11-2026 04:30",
+            "01-11-2026 04:30",
+            "01-11-2026 05:30",
+            "01-11-2026 05:30",
+        ),
+        ("Africa/Kigali", "2026-11-01", "M"): (
+            "11-01-2026 04:30",
+            "11-01-2026 04:30",
+            "11-01-2026 05:30",
+            "11-01-2026 05:30",
+        ),
+        ("Africa/Kigali", "2026-11-01", "Y"): (
+            "2026-11-01 04:30",
+            "2026-11-01 04:30",
+            "2026-11-01 05:30",
+            "2026-11-01 05:30",
+        ),
+        ("Africa/Kigali", "seconds"): ("2026-03-08 05:00:00", "2026-03-08 05:00:00"),
+        ("America/New_York", "2026-03-08", "D"): (
+            "08-03-2026 01:30",
+            "08-03-2026 01:30",
+            "08-03-2026 03:30",
+            "08-03-2026 03:30",
+        ),
+        ("America/New_York", "2026-03-08", "M"): (
+            "03-08-2026 01:30",
+            "03-08-2026 01:30",
+            "03-08-2026 03:30",
+            "03-08-2026 03:30",
+        ),
+        ("America/New_York", "2026-03-08", "Y"): (
+            "2026-03-08 01:30",
+            "2026-03-08 01:30",
+            "2026-03-08 03:30",
+            "2026-03-08 03:30",
+        ),
+        ("America/New_York", "2026-11-01", "D"): (
+            "01-11-2026 01:30",
+            "01-11-2026 01:30",
+            "01-11-2026 01:30",
+            "01-11-2026 01:30",
+        ),
+        ("America/New_York", "2026-11-01", "M"): (
+            "11-01-2026 01:30",
+            "11-01-2026 01:30",
+            "11-01-2026 01:30",
+            "11-01-2026 01:30",
+        ),
+        ("America/New_York", "2026-11-01", "Y"): (
+            "2026-11-01 01:30",
+            "2026-11-01 01:30",
+            "2026-11-01 01:30",
+            "2026-11-01 01:30",
+        ),
+        ("America/New_York", "seconds"): ("2026-03-08 03:00:00", "2026-03-08 03:00:00"),
+        ("Europe/Dublin", "2026-03-29", "D"): (
+            "29-03-2026 00:30",
+            "29-03-2026 00:30",
+            "29-03-2026 02:30",
+            "29-03-2026 02:30",
+        ),
+        ("Europe/Dublin", "2026-03-29", "M"): (
+            "03-29-2026 00:30",
+            "03-29-2026 00:30",
+            "03-29-2026 02:30",
+            "03-29-2026 02:30",
+        ),
+        ("Europe/Dublin", "2026-03-29", "Y"): (
+            "2026-03-29 00:30",
+            "2026-03-29 00:30",
+            "2026-03-29 02:30",
+            "2026-03-29 02:30",
+        ),
+        ("Europe/Dublin", "2026-10-25", "D"): (
+            "25-10-2026 01:30",
+            "25-10-2026 01:30",
+            "25-10-2026 01:30",
+            "25-10-2026 01:30",
+        ),
+        ("Europe/Dublin", "2026-10-25", "M"): (
+            "10-25-2026 01:30",
+            "10-25-2026 01:30",
+            "10-25-2026 01:30",
+            "10-25-2026 01:30",
+        ),
+        ("Europe/Dublin", "2026-10-25", "Y"): (
+            "2026-10-25 01:30",
+            "2026-10-25 01:30",
+            "2026-10-25 01:30",
+            "2026-10-25 01:30",
+        ),
+        ("Europe/Dublin", "seconds"): ("2026-03-29 02:00:00", "2026-03-29 02:00:00"),
+        ("America/Sao_Paulo", "2018-11-04", "D"): (
+            "03-11-2018 23:30",
+            "03-11-2018 23:30",
+            "04-11-2018 01:30",
+            "04-11-2018 01:30",
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "M"): (
+            "11-03-2018 23:30",
+            "11-03-2018 23:30",
+            "11-04-2018 01:30",
+            "11-04-2018 01:30",
+        ),
+        ("America/Sao_Paulo", "2018-11-04", "Y"): (
+            "2018-11-03 23:30",
+            "2018-11-03 23:30",
+            "2018-11-04 01:30",
+            "2018-11-04 01:30",
+        ),
+        ("America/Sao_Paulo", "2026-11-04", "D"): (
+            "03-11-2026 23:30",
+            "03-11-2026 23:30",
+            "04-11-2026 00:30",
+            "04-11-2026 00:30",
+        ),
+        ("America/Sao_Paulo", "2026-11-04", "M"): (
+            "11-03-2026 23:30",
+            "11-03-2026 23:30",
+            "11-04-2026 00:30",
+            "11-04-2026 00:30",
+        ),
+        ("America/Sao_Paulo", "2026-11-04", "Y"): (
+            "2026-11-03 23:30",
+            "2026-11-03 23:30",
+            "2026-11-04 00:30",
+            "2026-11-04 00:30",
+        ),
+        ("America/Sao_Paulo", "seconds"): ("2018-11-04 01:00:00", "2018-11-04 01:00:00"),
+    }
+    EXPECTED_MIDDLEWARE_DATES = {
+        ("UTC", "2026-03-08"): "2026-03-08 03:00",
+        ("UTC", "2026-11-01"): "2026-11-01 03:00",
+        ("Africa/Kigali", "2026-03-08"): "2026-03-08 05:00",
+        ("Africa/Kigali", "2026-11-01"): "2026-11-01 05:00",
+        ("America/New_York", "2026-03-08"): "2026-03-08 03:00",
+        ("America/New_York", "2026-11-01"): "2026-11-01 01:00",
+        ("Europe/Dublin", "2026-03-29"): "2026-03-29 02:00",
+        ("Europe/Dublin", "2026-10-25"): "2026-10-25 01:00",
+        ("America/Sao_Paulo", "2018-11-04"): "2018-11-04 01:00",
+        ("America/Sao_Paulo", "2026-11-04"): "2026-11-04 00:00",
+        ("USER_TIME_ZONE", "2026-03-08"): "2026-03-08 05:00",
+    }
+    EXPECTED_CONTACT_EXPORT = {
+        ("UTC", "2026-03-08"): (datetime.datetime(2026, 3, 8, 2, 30), datetime.datetime(2026, 3, 8, 3, 30)),
+        ("UTC", "2026-11-01"): (datetime.datetime(2026, 11, 1, 2, 30), datetime.datetime(2026, 11, 1, 3, 30)),
+        ("Africa/Kigali", "2026-03-08"): (datetime.datetime(2026, 3, 8, 4, 30), datetime.datetime(2026, 3, 8, 5, 30)),
+        ("Africa/Kigali", "2026-11-01"): (
+            datetime.datetime(2026, 11, 1, 4, 30),
+            datetime.datetime(2026, 11, 1, 5, 30),
+        ),
+        ("America/New_York", "2026-03-08"): (
+            datetime.datetime(2026, 3, 8, 1, 30),
+            datetime.datetime(2026, 3, 8, 3, 30),
+        ),
+        ("America/New_York", "2026-11-01"): (
+            datetime.datetime(2026, 11, 1, 1, 30),
+            datetime.datetime(2026, 11, 1, 1, 30),
+        ),
+        ("Europe/Dublin", "2026-03-29"): (
+            datetime.datetime(2026, 3, 29, 0, 30),
+            datetime.datetime(2026, 3, 29, 2, 30),
+        ),
+        ("Europe/Dublin", "2026-10-25"): (
+            datetime.datetime(2026, 10, 25, 1, 30),
+            datetime.datetime(2026, 10, 25, 1, 30),
+        ),
+        ("America/Sao_Paulo", "2018-11-04"): (
+            datetime.datetime(2018, 11, 3, 23, 30),
+            datetime.datetime(2018, 11, 4, 1, 30),
+        ),
+        ("America/Sao_Paulo", "2026-11-04"): (
+            datetime.datetime(2026, 11, 3, 23, 30),
+            datetime.datetime(2026, 11, 4, 0, 30),
+        ),
+    }
+    EXPECTED_UTCOFFSET = {
+        ("UTC", "2026-03-08"): (0, 0),
+        ("UTC", "2026-11-01"): (0, 0),
+        ("Africa/Kigali", "2026-03-08"): (120, 120),
+        ("Africa/Kigali", "2026-11-01"): (120, 120),
+        ("America/New_York", "2026-03-08"): (-300, -240),
+        ("America/New_York", "2026-11-01"): (-240, -300),
+        ("Europe/Dublin", "2026-03-29"): (0, 60),
+        ("Europe/Dublin", "2026-10-25"): (60, 0),
+        ("America/Sao_Paulo", "2018-11-04"): (-180, -120),
+        ("America/Sao_Paulo", "2026-11-04"): (-180, -180),
+    }
+    EXPECTED_LAYER_HOUR = {
+        ("UTC", "2026-03-08T02:00:00+00:00"): [
+            (datetime.date(2026, 3, 7), "2026-03-07T00:00:00Z", "2026-03-07T23:59:59Z")
+        ],
+        ("UTC", "2026-03-08T03:00:00+00:00"): [],
+        ("Africa/Kigali", "2026-03-08T00:00:00+00:00"): [
+            (datetime.date(2026, 3, 7), "2026-03-06T22:00:00Z", "2026-03-07T21:59:59Z")
+        ],
+        ("Africa/Kigali", "2026-03-08T01:00:00+00:00"): [],
+        ("America/New_York", "2026-03-09T06:00:00+00:00"): [
+            (datetime.date(2026, 3, 8), "2026-03-08T05:00:00Z", "2026-03-09T03:59:59Z")
+        ],
+        ("America/New_York", "2026-03-08T07:30:00+00:00"): [],
+        ("America/New_York", "2026-11-01T07:00:00+00:00"): [
+            (datetime.date(2026, 10, 31), "2026-10-31T04:00:00Z", "2026-11-01T03:59:59Z")
+        ],
+        ("America/New_York", "2026-11-01T05:30:00+00:00"): [],
+        ("Europe/Dublin", "2026-03-29T01:00:00+00:00"): [
+            (datetime.date(2026, 3, 28), "2026-03-28T00:00:00Z", "2026-03-28T23:59:59Z")
+        ],
+        ("Europe/Dublin", "2026-03-29T00:30:00+00:00"): [],
+        ("Europe/Dublin", "2026-10-25T02:00:00+00:00"): [
+            (datetime.date(2026, 10, 24), "2026-10-23T23:00:00Z", "2026-10-24T22:59:59Z")
+        ],
+        ("Europe/Dublin", "2026-10-25T00:30:00+00:00"): [],
+        ("America/Sao_Paulo", "2018-11-04T04:00:00+00:00"): [
+            (datetime.date(2018, 11, 3), "2018-11-03T03:00:00Z", "2018-11-04T02:59:59Z")
+        ],
+        ("America/Sao_Paulo", "2018-11-04T03:30:00+00:00"): [],
+        ("America/Sao_Paulo", "2026-11-04T05:00:00+00:00"): [
+            (datetime.date(2026, 11, 3), "2026-11-03T03:00:00Z", "2026-11-04T02:59:59Z")
+        ],
+        ("America/Sao_Paulo", "2026-11-04T06:00:00+00:00"): [],
+    }
+
+    def _use_timezone(self, name):
+        Org.objects.filter(id=self.org.id).update(timezone=name)
+        self.org.refresh_from_db(fields=["timezone"])
+        return self.org.timezone
+
+    def _use_date_format(self, date_format):
+        Org.objects.filter(id=self.org.id).update(date_format=date_format)
+        self.org.refresh_from_db(fields=["date_format"])
+
+    @staticmethod
+    def _utc(dt):
+        return dt.astimezone(datetime.timezone.utc).isoformat()
+
+    def _local(self, dt):
+        return dt.astimezone(self.org.timezone).isoformat()
+
+    @staticmethod
+    def _parse_utc(value):
+        return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+
+    def _local_times(self, zone, day):
+        local_times = [self.REGULAR_LOCAL_TIME]
+        if (zone, day) in self.SPECIAL_LOCAL_TIMES:
+            local_times.append(self.SPECIAL_LOCAL_TIMES[(zone, day)])
+        return [f"{hour:02d}:{minute:02d}" for hour, minute in local_times]
+
+    def _assert_expected(self, expected, case, obtained):
+        self.assertEqual(expected[case], obtained)
+
+    def test_schedules(self):
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                for local_time in self._local_times(zone, day):
+                    for period in (Schedule.REPEAT_DAILY, Schedule.REPEAT_WEEKLY, Schedule.REPEAT_MONTHLY):
+                        with self.subTest(zone=zone, date=day, period=period, hour=local_time):
+                            start_time = self.SCHEDULE_STARTS[(zone, day, period, local_time)]
+                            days = self.WEEKLY_REPEAT_DAYS[day] if period == Schedule.REPEAT_WEEKLY else None
+                            now = start_time + datetime.timedelta(minutes=1)
+
+                            schedule = Schedule.create_schedule(
+                                self.org, self.admin, start_time, period, days, now=now
+                            )
+                            schedule.refresh_from_db()
+
+                            fire1 = schedule.next_fire
+                            fire2 = schedule.calculate_next_fire(fire1)
+                            fire3 = schedule.calculate_next_fire(fire2)
+
+                            obtained = {
+                                "repeat_hour_of_day": schedule.repeat_hour_of_day,
+                                "repeat_minute_of_hour": schedule.repeat_minute_of_hour,
+                                "repeat_day_of_month": schedule.repeat_day_of_month,
+                                "repeat_days_of_week": schedule.repeat_days_of_week,
+                                "fires": [(self._utc(fire), self._local(fire)) for fire in (fire1, fire2, fire3)],
+                            }
+                            self._assert_expected(self.EXPECTED_SCHEDULES, (zone, day, period, local_time), obtained)
+
+    def test_message_export_range(self):
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                with self.subTest(zone=zone, date=day):
+                    _, window_start, window_end = self.EXPECTED_DAY_WINDOWS[(zone, day)]
+                    first, last = self._parse_utc(window_start), self._parse_utc(window_end)
+
+                    contact = self.create_contact(f"Parity {zone} {day}", phone="+12025550100")
+                    for text, created_on in (
+                        ("before", first - datetime.timedelta(seconds=1)),
+                        ("first", first),
+                        ("last", last),
+                        ("after", last + datetime.timedelta(seconds=1)),
+                    ):
+                        self.create_incoming_msg(contact, text, created_on=created_on)
+
+                    export_day = datetime.date.fromisoformat(day)
+                    task = ExportMessagesTask.create(
+                        self.org,
+                        self.admin,
+                        system_label=SystemLabel.TYPE_INBOX,
+                        start_date=export_day,
+                        end_date=export_day,
+                    )
+                    with self.mockReadOnly():
+                        temp, _ = task.write_export()
+
+                    sheet = load_workbook(temp.name).worksheets[0]
+                    headers = [cell.value for cell in sheet[1]]
+                    rows = [
+                        (row[headers.index("Date")], row[headers.index("Text")])
+                        for row in sheet.iter_rows(min_row=2, values_only=True)
+                    ]
+
+                    Msg.objects.filter(contact=contact).delete()
+                    contact.urns.all().delete()
+                    contact.delete()
+
+                    self._assert_expected(self.EXPECTED_EXPORT_ROWS, (zone, day), rows)
+
+    def test_contact_import_values(self):
+        for zone in self.ZONES:
+            tz = self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                for local_time in self._local_times(zone, day):
+                    with self.subTest(zone=zone, date=day, hour=local_time):
+                        value = datetime.datetime.fromisoformat(f"{day}T{local_time}")
+                        self._assert_expected(
+                            self.EXPECTED_IMPORT_VALUES,
+                            (zone, day, local_time),
+                            ContactImport._parse_value(value, tz=tz),
+                        )
+
+        tz = self.org.timezone
+        controls = (
+            ("aware", datetime.datetime(2026, 3, 8, 9, 0, tzinfo=datetime.timezone.utc), tz),
+            ("date", datetime.date(2026, 3, 8), tz),
+            ("naive", datetime.datetime(2026, 3, 8, 9, 0), None),
+        )
+        for control, value, control_tz in controls:
+            with self.subTest(control=control):
+                self._assert_expected(
+                    self.EXPECTED_IMPORT_VALUES, control, ContactImport._parse_value(value, tz=control_tz)
+                )
+
+    def test_datetime_to_str(self):
+        for zone in self.ZONES:
+            tz = self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                with self.subTest(zone=zone, date=day):
+                    instant = self.REFERENCE_INSTANTS[(zone, day)]
+                    obtained = (
+                        datetime_to_str(datetime.date.fromisoformat(day), self.PARITY_FORMAT, tz),
+                        datetime_to_str(instant - datetime.timedelta(minutes=30), self.PARITY_FORMAT, tz),
+                        datetime_to_str(instant + datetime.timedelta(minutes=30), self.PARITY_FORMAT, tz),
+                    )
+                    self._assert_expected(self.EXPECTED_DATETIME_STR, (zone, day), obtained)
+
+        self.assertIsNone(datetime_to_str(None, self.PARITY_FORMAT, self.org.timezone))
+
+    def test_previous_local_day_window(self):
+        for zone in self.ZONES:
+            tz = self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                with self.subTest(zone=zone, date=day):
+                    next_day = datetime.date.fromisoformat(day) + datetime.timedelta(days=1)
+                    now = datetime.datetime.combine(next_day, datetime.time(12, 0), tzinfo=datetime.timezone.utc)
+                    self._assert_expected(self.EXPECTED_DAY_WINDOWS, (zone, day), previous_local_day_window(now, tz))
+
+    def test_short_datetime(self):
+        context = {"user_org": self.org}
+
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                instant = self.REFERENCE_INSTANTS[(zone, day)]
+
+                for date_format in self.DATE_FORMATS:
+                    self._use_date_format(date_format)
+
+                    with self.subTest(zone=zone, date=day, date_format=date_format):
+                        with patch.object(timezone, "now", return_value=instant + datetime.timedelta(hours=1)):
+                            obtained = tuple(
+                                short_datetime(context, instant + delta)
+                                for delta in (
+                                    datetime.timedelta(minutes=-30),
+                                    datetime.timedelta(minutes=30),
+                                    datetime.timedelta(hours=-13),
+                                )
+                            )
+                        self._assert_expected(self.EXPECTED_SHORT_DATETIME, (zone, day, date_format), obtained)
+
+        self._use_timezone("America/Sao_Paulo")
+        now = datetime.datetime(2026, 11, 4, 4, 0, tzinfo=datetime.timezone.utc)
+        dtime = datetime.datetime(2018, 11, 4, 2, 30, tzinfo=datetime.timezone.utc)
+
+        for date_format in self.DATE_FORMATS:
+            self._use_date_format(date_format)
+
+            with self.subTest(zone="America/Sao_Paulo", date="other year", date_format=date_format):
+                with patch.object(timezone, "now", return_value=now):
+                    obtained = short_datetime(context, dtime)
+                self._assert_expected(
+                    self.EXPECTED_SHORT_DATETIME, ("America/Sao_Paulo", "other year", date_format), obtained
+                )
+
+    def test_grant_date_format(self):
+        granter = self.create_user("parity_granter", group_names=("Granters",))
+        self.login(granter)
+
+        for index, zone in enumerate(self.ZONES):
+            with self.subTest(zone=zone):
+                self.client.post(
+                    reverse("orgs.org_grant"),
+                    {
+                        "email": f"parity{index}@example.com",
+                        "first_name": "Parity",
+                        "last_name": f"Zone {index}",
+                        "name": f"Parity {zone}",
+                        "timezone": zone,
+                        "credits": "100000",
+                        "password": "dukenukem",
+                    },
+                )
+
+                org = Org.objects.get(name=f"Parity {zone}")
+                self._assert_expected(self.EXPECTED_GRANT, zone, (org.date_format, str(org.timezone)))
+
+    def test_update_project_timezone(self):
+        self.org.proj_uuid = uuid.uuid4()
+        self.org.save(update_fields=("proj_uuid",))
+
+        for zone in self.ZONES:
+            with self.subTest(zone=zone):
+                update_project_config(project_uuid=str(self.org.proj_uuid), timezone_location=zone)
+
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT timezone FROM orgs_org WHERE id = %s", [self.org.id])
+                    stored = cursor.fetchone()[0]
+
+                self.assertEqual(zone, stored)
+                self.assertEqual(zone, str(Org.objects.get(id=self.org.id).timezone))
+
+    def test_timezone_choices(self):
+        field = TimeZoneFormField()
+        labels = dict(field.choices)
+
+        self.assertEqual(self.EXPECTED_CHOICES_COUNT, len(field.choices))
+        self.assertEqual("(GMT+0000) UTC", labels["UTC"])
+        self.assertEqual("(GMT+0200) Africa/Kigali", labels["Africa/Kigali"])
+        self.assertEqual("(GMT-0300) America/Sao_Paulo", labels["America/Sao_Paulo"])
+
+        # labels are built at import time with the current offset
+        self.assertIn(labels["America/New_York"], {"(GMT-0500) America/New_York", "(GMT-0400) America/New_York"})
+        self.assertIn(labels["Europe/Dublin"], {"(GMT+0000) Europe/Dublin", "(GMT+0100) Europe/Dublin"})
+
+        offsets = [int(label[4:9]) for _, label in field.choices]
+        self.assertEqual(sorted(offsets), offsets)
+
+        for zone in self.ZONES:
+            with self.subTest(zone=zone):
+                self.assertEqual(zone, str(field.clean(zone)))
+                self._assert_expected(
+                    self.EXPECTED_COUNTRY_CODES, zone, timezone_to_country_code(self._use_timezone(zone))
+                )
+
+    def test_format_datetime(self):
+        context = {"user_org": self.org}
+
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                instant = self.REFERENCE_INSTANTS[(zone, day)]
+                before = instant - datetime.timedelta(minutes=30)
+                after = instant + datetime.timedelta(minutes=30)
+
+                for date_format in self.DATE_FORMATS:
+                    self._use_date_format(date_format)
+
+                    with self.subTest(zone=zone, date=day, date_format=date_format):
+                        obtained = (
+                            format_datetime(context, before),
+                            self.org.format_datetime(before),
+                            format_datetime(context, after),
+                            self.org.format_datetime(after),
+                        )
+                        self._assert_expected(self.EXPECTED_FORMAT_DATETIME, (zone, day, date_format), obtained)
+
+            with self.subTest(zone=zone, seconds=True):
+                instant = self.REFERENCE_INSTANTS[(zone, self.ZONE_DATES[zone][0])]
+                obtained = (
+                    format_datetime(context, instant, seconds=True),
+                    self.org.format_datetime(instant, seconds=True),
+                )
+                self._assert_expected(self.EXPECTED_FORMAT_DATETIME, (zone, "seconds"), obtained)
+
+    def test_middleware_activates_org_timezone(self):
+        template = Template('{{ value|date:"Y-m-d H:i" }}')
+
+        def render(org, instant):
+            request = RequestFactory().get("/")
+            request.org = org
+            try:
+                return TimezoneMiddleware(lambda r: template.render(Context({"value": instant})))(request)
+            finally:
+                timezone.deactivate()
+
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                with self.subTest(zone=zone, date=day):
+                    rendered = render(self.org, self.REFERENCE_INSTANTS[(zone, day)])
+                    self._assert_expected(self.EXPECTED_MIDDLEWARE_DATES, (zone, day), rendered)
+
+        with self.subTest(org=None):
+            rendered = render(None, self.REFERENCE_INSTANTS[("Africa/Kigali", "2026-03-08")])
+            self._assert_expected(self.EXPECTED_MIDDLEWARE_DATES, ("USER_TIME_ZONE", "2026-03-08"), rendered)
+
+    def test_contact_download_datetimes(self):
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                with self.subTest(zone=zone, date=day):
+                    instant = self.REFERENCE_INSTANTS[(zone, day)]
+                    contact = self.create_contact(f"Parity {zone} {day}")
+                    Contact.objects.filter(id=contact.id).update(
+                        created_on=instant - datetime.timedelta(minutes=30),
+                        last_seen_on=instant + datetime.timedelta(minutes=30),
+                    )
+
+                    with self.mockReadOnly():
+                        temp, _ = ContactDownloadByStatusService._generate_xlsx_for_contacts(self.org, [contact.id])
+
+                    sheet = load_workbook(temp.name).worksheets[0]
+                    headers = [cell.value for cell in sheet[1]]
+                    row = next(sheet.iter_rows(min_row=2, values_only=True))
+                    obtained = (row[headers.index("Created On")], row[headers.index("Last Seen On")])
+
+                    contact.delete()
+
+                    self._assert_expected(self.EXPECTED_CONTACT_EXPORT, (zone, day), obtained)
+
+    def test_flow_results_utcoffset(self):
+        flow = self.get_flow("color_v13")
+        results_url = reverse("flows.flow_results", args=[flow.uuid])
+        self.login(self.admin)
+
+        for zone in self.ZONES:
+            self._use_timezone(zone)
+
+            for day in self.ZONE_DATES[zone]:
+                with self.subTest(zone=zone, date=day):
+                    instant = self.REFERENCE_INSTANTS[(zone, day)]
+                    offsets = []
+
+                    for moment in (instant - datetime.timedelta(minutes=30), instant + datetime.timedelta(minutes=30)):
+                        with patch("temba.flows.views.datetime") as mock_datetime:
+                            mock_datetime.now.side_effect = lambda tz, moment=moment: moment.astimezone(tz)
+                            response = self.client.get(results_url)
+
+                        offsets.append(response.context["utcoffset"])
+
+                    self._assert_expected(self.EXPECTED_UTCOFFSET, (zone, day), tuple(offsets))
+
+    def test_validate_layers_local_hour(self):
+        self.org.proj_uuid = uuid.uuid4()
+        self.org.save(update_fields=("proj_uuid",))
+
+        for zone, now in self.LAYER_HOUR_INSTANTS:
+            self._use_timezone(zone)
+
+            with self.subTest(zone=zone, now=now.isoformat()):
+                with patch("temba.utils.datalake.layer_validation._check_project") as mock_check_project:
+                    validate_layers(now, [str(self.org.proj_uuid)])
+
+                checked = [call.args[1:] for call in mock_check_project.call_args_list]
+                self._assert_expected(self.EXPECTED_LAYER_HOUR, (zone, now.isoformat()), checked)
 
 
 class TemplateTagTest(TembaTest):
