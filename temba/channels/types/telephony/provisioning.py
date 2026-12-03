@@ -148,13 +148,27 @@ class SIPProvisioner:
     def _ensure_password_entry(self, name):
         """
         Writes a password nobody sees so the SIP user has a valid reference. Never replaces an existing one.
-        Returns True when it wrote one.
+        Creates the credential Secret when it is missing. Returns True when it wrote one.
         """
-        secret = self.client.get_secret(self.secret_name)
+        try:
+            secret = self.client.get_secret(self.secret_name)
+        except KubernetesNotFound:
+            self._write_password_key(name, encode_password(generate_password()))
+            return True
         if name in (secret.get("data") or {}):
             return False
-        self.client.patch_secret_data(self.secret_name, {name: encode_password(generate_password())})
+        self._write_password_key(name, encode_password(generate_password()))
         return True
+
+    def _write_password_key(self, name, encoded):
+        """Writes one key on the credential Secret, creating the Secret when it does not exist."""
+        try:
+            self.client.patch_secret_data(self.secret_name, {name: encoded})
+        except KubernetesNotFound:
+            try:
+                self.client.create_secret(self.secret_name, {name: encoded})
+            except KubernetesConflict:
+                self.client.patch_secret_data(self.secret_name, {name: encoded})
 
     def has_password_entry(self, name):
         """Whether the credential Secret already holds a password for ``name``. A missing Secret counts as no."""
@@ -230,7 +244,7 @@ class SIPProvisioner:
 
         self.client.begin_operation()
         try:
-            self.client.patch_secret_data(self.secret_name, {name: encode_password(password)})
+            self._write_password_key(name, encode_password(password))
         except KubernetesError as e:
             raise SIPProvisioningError(_code_for(e)) from e
         return password

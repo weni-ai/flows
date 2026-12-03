@@ -100,6 +100,13 @@ class FakeKubernetes:
             raise KubernetesNotFound("not found", status=404, reason="NotFound")
         return {"data": dict(self.secrets[name])}
 
+    def create_secret(self, name, data):
+        self._record("create_secret", name, None)
+        if name in self.secrets:
+            raise KubernetesConflict("already exists", status=409, reason="AlreadyExists")
+        self.secrets[name] = dict(data)
+        return {}
+
     def patch_secret_data(self, name, data):
         self._record("patch_secret", name, None)
         if name not in self.secrets:

@@ -23,6 +23,7 @@ class TelephonyPSTNType(ChannelType):
     icon = "icon-channel-twilio"
     show_config_page = False
     show_public_addresses = True
+    async_activation = False
 
     claim_blurb = _(
         "Connect a PSTN telephone number for voice conversations with your conversational agent. "
