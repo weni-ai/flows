@@ -130,6 +130,20 @@ class KubernetesClientTest(SimpleTestCase):
         self.assertEqual({"data": {"tph-a": "c2VjcmV0"}}, self._client(session).get_secret("creds"))
         self.assertTrue(session.requests[0]["url"].endswith("/api/v1/namespaces/kubevoip/secrets/creds"))
 
+    def test_create_secret(self):
+        session = StubSession(StubResponse(201, {"metadata": {"name": "creds"}}))
+
+        self._client(session).create_secret("creds", {"tph-a": "c2VjcmV0"})
+
+        request = session.requests[0]
+        self.assertEqual("POST", request["method"])
+        self.assertTrue(request["url"].endswith("/api/v1/namespaces/kubevoip/secrets"))
+        body = json.loads(request["data"])
+        self.assertEqual("Secret", body["kind"])
+        self.assertEqual("Opaque", body["type"])
+        self.assertEqual({"tph-a": "c2VjcmV0"}, body["data"])
+        self.assertEqual("creds", body["metadata"]["name"])
+
     def test_delete_with_empty_body(self):
         session = StubSession(StubResponse(200, None))
 

@@ -12,6 +12,7 @@ from temba.tests import TembaTest
 
 from ...models import Channel
 from . import constants, manifests, provisioning
+from .type import TelephonyPSTNType
 from .fake_kubernetes import FakeKubernetes
 from .kubernetes_client import KubernetesForbidden
 from .reconciliation import run_reconciliation
@@ -22,6 +23,9 @@ TEST_ELEVENLABS_VOICE_ID = "test-el-voice-id"
 
 
 class TelephonyPSTNTypeTest(TembaTest):
+    def test_activation_is_synchronous(self):
+        self.assertFalse(TelephonyPSTNType().async_activation)
+
     def _claim_url(self):
         return reverse("channels.types.telephony.claim")
 

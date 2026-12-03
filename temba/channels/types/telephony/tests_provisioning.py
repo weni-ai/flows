@@ -209,13 +209,14 @@ class SIPProvisionerTest(SimpleTestCase):
         self.assertEqual("SIP provisioning failed", str(ctx.exception))
         self.assertEqual([], self.fake.names(constants.KIND_CALL_SCOPE))
 
-    def test_missing_credential_secret_is_misconfiguration(self):
+    def test_missing_credential_secret_is_created(self):
         del self.fake.secrets[SECRET_NAME]
 
-        with self.assertRaises(SIPProvisioningError) as ctx:
-            self._provision()
+        metadata = self._provision()
 
-        self.assertEqual(provisioning.ERROR_MISCONFIGURED, ctx.exception.code)
+        self.assertEqual(NAME, metadata["sip_resource_name"])
+        self.assertIn(NAME, self.fake.secrets[SECRET_NAME])
+        self.assertEqual(1, len(self.fake.calls_of("create_secret")))
 
     def test_failed_rerun_does_not_erase_a_password_it_did_not_create(self):
         self._provision()
@@ -269,6 +270,14 @@ class SIPProvisionerTest(SimpleTestCase):
         logged = "\n".join(self.handler.text)
         self.assertNotIn(first, logged)
         self.assertNotIn(second, logged)
+
+    def test_issue_password_creates_the_secret_when_missing(self):
+        del self.fake.secrets[SECRET_NAME]
+
+        password = self.provisioner.issue_password(CHANNEL_UUID)
+
+        self.assertEqual(base64.b64encode(password.encode()).decode(), self.fake.secrets[SECRET_NAME][NAME])
+        self.assertEqual(1, len(self.fake.calls_of("create_secret")))
 
     def test_issue_password_failure_changes_nothing(self):
         self._provision()

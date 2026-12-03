@@ -1,9 +1,9 @@
 """
 Minimal client for the in-cluster Kubernetes API, used only to manage the KubeVoIP objects of TPH channels.
 
-It is deliberately narrow: five operations on the custom resources of one namespace plus ``get`` and merge-patch of a
-single Secret. It authenticates with the mounted service account, verifies TLS, applies an explicit timeout and retries a
-bounded number of times, only on failures that can plausibly succeed on another attempt (Principle XI).
+It is deliberately narrow: five operations on the custom resources of one namespace plus ``get``, create and merge-patch
+of a single Secret. It authenticates with the mounted service account, verifies TLS, applies an explicit timeout and
+retries a bounded number of times, only on failures that can plausibly succeed on another attempt (Principle XI).
 
 Errors never carry the response body: it can echo the submitted manifest, which may hold a password.
 """
@@ -97,6 +97,20 @@ class KubernetesClient:
 
     def get_secret(self, name):
         return self._request("GET", self._secret_path(name))
+
+    def create_secret(self, name, data):
+        """Creates an Opaque Secret. ``data`` values must already be base64."""
+        return self._request(
+            "POST",
+            f"/api/v1/namespaces/{self.namespace}/secrets",
+            json_body={
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {"name": name, "namespace": self.namespace},
+                "type": "Opaque",
+                "data": data,
+            },
+        )
 
     def patch_secret_data(self, name, data):
         """Merge-patches ``data`` of a Secret. A value of ``None`` removes the key. Values must already be base64."""
