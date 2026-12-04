@@ -66,7 +66,7 @@ Phase 0 of `/speckit-plan`. The spec has no `NEEDS CLARIFICATION` marker. This f
 | `expires_at` | absolute UTC time, RFC 3339 (for example `2026-11-28T03:00:00+00:00`), computed as the time of the exchange plus `expires_in` |
 | `oauth_provider` | `mercadolivre` |
 | `oauth_status` | `active` |
-| `post_sale_enabled` | `false` |
+| `post_sale_enabled` | `true` |
 | `pre_sale_enabled` | `false` |
 
 - **Rationale**: `access_token`, `refresh_token`, `oauth_provider` and `oauth_status` are the names and the `active` value the Outlook config already uses, so the later RP-04 job can use `needs_reconnect` in the same field. An absolute time lets Courier compare with its own clock without knowing when the token was issued, and RFC 3339 parses in Go (`time.RFC3339`) and in Python. `callback_domain` is not stored, because Courier needs no callback from this channel.
@@ -75,9 +75,10 @@ Phase 0 of `/speckit-plan`. The spec has no `NEEDS CLARIFICATION` marker. This f
 
 ## R8. Switches (spec assumption 3)
 
-- **Decision**: both created `false`, as the design document says ("os dois desligados até o merchant ligar").
-- **Consequence recorded**: until RP-05 gives a screen, turning one on is an operator change to the channel config. This does not block the tests of this feature, and it must be listed in the pull request so that the pilot team knows.
-- **Alternatives considered**: create with post-sale on. Rejected: it contradicts the design document and would let messages be processed for a seller whose merchant never agreed.
+- **Decision (clarified 2026-12-04)**: `post_sale_enabled` created `true` and `pre_sale_enabled` created `false`. The design document says both off until the merchant turns them on, and this is a deliberate difference.
+- **Rationale**: the pilot is post-sale, and without RP-05 there is no screen to turn the switch on. The person who connects is the seller administrator, who has just authorized the application, so the connection is the consent. Pre-sale is F2 and stays off.
+- **Consequence recorded**: Courier CO-02 will process post-sale messages as soon as the channel exists, so Courier must be ready before the claim is enabled in an environment (the three settings stay empty until then). Turning post-sale off before RP-05 is an operator change to the channel config. The pull request must list this.
+- **Alternatives considered**: both off, as the design document says. Rejected by the clarification, because the pilot would need a manual edit per seller. A setting for the initial value. Rejected: one more setting for a value that is fixed for the pilot.
 
 ## R9. Availability (spec assumption 6)
 

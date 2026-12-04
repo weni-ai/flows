@@ -187,7 +187,7 @@ Mapped one-to-one with the spec Test Strategy and the scenarios in [quickstart.m
 | ML changes the error codes or the answer shape | A real failure shows the generic message | Unknown codes go to the generic path and to Sentry with the code. The map is one dictionary of named constants |
 | The redirect URI at ML differs from the setting by one character | Every connection fails at ML | The quickstart lists the exact path to register. The start endpoint sends the setting value untouched |
 | The ML account call is slow | The request holds a web worker for up to 20 seconds | Peak load is a few per minute. The timeout is a named constant. No retry |
-| The switches are created `false` and there is no screen until RP-05 | A pilot seller receives nothing until an operator edits the config | Recorded in the contract and in the PR description for the pilot team |
+| `post_sale_enabled` is created `true` | Courier would process post-sale messages as soon as the channel exists, before the merchant sees any screen | The three settings stay empty in an environment until Courier CO-02 is ready. Recorded in the contract and in the PR description. Turning it off before RP-05 is an operator edit of the config |
 | Two helpers repeat the Outlook ones (account id, correlation id) | Two copies to keep | Moving them to a shared place is outside this change (Principle XVI). A follow-up can unify them |
 | `ChannelAddressConflict` message does not fit the claim page | The user sees a technical text | The callback maps the error to its own message (R6) |
 | The same user starts in two tabs | Two attempts | Each works once. The last matching return wins, the other is rejected as a replay |

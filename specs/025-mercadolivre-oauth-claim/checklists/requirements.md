@@ -37,7 +37,7 @@
 - No clarification markers were needed. The seven open questions of the feature description were each taken as a recorded default in "Assumptions". Planning decided each of them (research R3, R7, R8, R9, R13), and only the Courier confirmation of the config keys is still open. The questions, for reference:
   1. `state`: opaque nonce with a server-side attempt, as in the Outlook flow, not a signed value.
   2. Config contract: key names and absolute expiry format, to align with Courier CO-02 and RP-04. `oauth_provider` and `oauth_status` reuse the Outlook names.
-  3. Switches: both created false in the channel config. Known gap: until RP-05 there is no screen to turn them on.
+  3. Switches: clarified on 2026-12-04, `post_sale_enabled` true and `pre_sale_enabled` false at creation (differs from the design document). No screen to change them until RP-05.
   4. Token exposure: channel page, list and v2 API checked in this feature. Other surfaces are searched in planning.
   5. Seller already connected in the same organization: the conflict error is enough until RP-05.
   6. Availability: the option shows only when the ML application settings are present, with no separate beta flag.

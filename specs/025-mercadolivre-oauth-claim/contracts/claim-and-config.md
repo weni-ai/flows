@@ -62,7 +62,7 @@ No retry for either call.
   "expires_at": "2026-11-28T03:00:00+00:00",
   "oauth_provider": "mercadolivre",
   "oauth_status": "active",
-  "post_sale_enabled": false,
+  "post_sale_enabled": true,
   "pre_sale_enabled": false
 }
 ```
@@ -74,8 +74,8 @@ No retry for either call.
 | `expires_at` | string | RFC 3339, UTC, exchange time plus `expires_in` |
 | `oauth_provider` | string | always `mercadolivre` |
 | `oauth_status` | string | `active` at creation. RP-04 may write `needs_reconnect` |
-| `post_sale_enabled` | boolean | `false` at creation, changed by RP-05 |
-| `pre_sale_enabled` | boolean | `false` at creation, changed by RP-05 |
+| `post_sale_enabled` | boolean | `true` at creation (the connection is the consent), changed by RP-05. A missing key means off for the reader |
+| `pre_sale_enabled` | boolean | `false` at creation, turned on by a later feature (F2) or RP-05. A missing key means off for the reader |
 
 The client id and the client secret are never in the config. No other API of Flows returns this config.
 
@@ -107,7 +107,7 @@ Every failure after the attempt is taken leaves the attempt consumed and no acti
 
 | Consumer | Needs | Owner |
 |---|---|---|
-| Courier | the config keys of section 4 and `expires_at` as RFC 3339 | Courier task CO-02 |
+| Courier | the config keys of section 4 and `expires_at` as RFC 3339, and the readiness to process post-sale messages (the channel is created with `post_sale_enabled` true), before any environment has the three settings filled | Courier task CO-02 |
 | Refresh job | the same keys, and the rule that the refresh token is single use | RP-04 |
 | Merchant screens | the two switches | RP-05 |
 | Operators | the three settings, and the redirect URI registered at ML | deploy |

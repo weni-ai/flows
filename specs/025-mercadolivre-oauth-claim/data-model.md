@@ -56,7 +56,7 @@ The channel is created only after both ML calls are valid (FR-011). The activati
 | `expires_at` | text | RFC 3339 UTC time of expiry | this feature, replaced by RP-04 |
 | `oauth_provider` | text | `mercadolivre` | this feature |
 | `oauth_status` | text | `active` (RP-04 may set `needs_reconnect`) | this feature |
-| `post_sale_enabled` | boolean | `false` | this feature, changed by RP-05 |
+| `post_sale_enabled` | boolean | `true` | this feature, changed by RP-05 |
 | `pre_sale_enabled` | boolean | `false` | this feature, changed by RP-05 |
 
 Rules:

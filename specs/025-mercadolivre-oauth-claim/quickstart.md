@@ -34,7 +34,7 @@ ML is mocked, and each scenario is one test.
 | Start by GET | GET on start | 405 |
 | Permission | Editor without `channel_claim` and a signed-out client call start and callback | Denied, no attempt |
 | Full flow | Start, then callback with the returned `state` and a code, ML mocked with seller `415458330` and nickname `SELLER_X` | One active `ML` channel, address `415458330`, name `SELLER_X`, redirect to the channel page, seven `ml_*` fields exist |
-| Config | Read the channel config after the full flow | The seven keys of the contract, `expires_at` parseable as RFC 3339, both switches `false`, no client id or secret |
+| Config | Read the channel config after the full flow | The seven keys of the contract, `expires_at` parseable as RFC 3339, `post_sale_enabled` true, `pre_sale_enabled` false, no client id or secret |
 | Verifier | Inspect the token call | `code_verifier` matches the `code_challenge` of the start (S256), `redirect_uri` equals the setting |
 | No nickname | Account answer without `nickname` | Name is the seller id |
 | Long nickname | Nickname of 200 characters | Name is cut to 128 |
@@ -65,8 +65,8 @@ ML is mocked, and each scenario is one test.
 3. Check in the database that the channel config holds the contract keys, and that the logs of the connection hold no token.
 4. Try again with the same seller. Expect the "already connected" message.
 5. Try with a collaborator account. Expect the message that asks for the administrator.
-6. To test inbound processing later, an operator sets `post_sale_enabled` to `true` in the channel config. There is no screen for it until RP-05.
+6. Check that the channel config has `post_sale_enabled` true and `pre_sale_enabled` false. To stop post-sale processing before RP-05, an operator sets `post_sale_enabled` to `false` in the channel config, because there is no screen for it.
 
 ## 4. Rollback
 
-Leave the three settings empty. The type disappears from the claim page and the start endpoint does nothing. Channels already created are not affected. No migration is involved.
+Leave the three settings empty. The type disappears from the claim page and the start endpoint does nothing. Channels already created are not removed, and since they were created with `post_sale_enabled` true, Courier keeps processing their post-sale messages. To stop that for a channel, an operator sets `post_sale_enabled` to `false` in its config, or releases the channel (which also clears its tokens). No migration is involved.

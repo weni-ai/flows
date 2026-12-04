@@ -19,7 +19,7 @@
 - Product Spec: none
 - Problem: a project cannot connect its Mercado Livre (ML) seller. The channel type `ML` exists, but nothing creates it from the interface, and a plain "type the seller id" form would let any organization take a seller it does not own. The rule of one active channel per seller is platform-wide, so a seller held by the wrong organization blocks the real owner.
 - Acceptance criteria:
-  - AC-1: A project admin who is the ML seller administrator completes the flow and gets one active `ML` channel whose address is the seller id confirmed by ML and whose name is the nickname.
+  - AC-1: A channel admin (a user with `channels.channel_claim`) who signs in at ML as the seller administrator completes the flow and gets one active `ML` channel whose address is the seller id confirmed by ML and whose name is the nickname.
   - AC-2: The channel is created only after the token exchange and the seller confirmation succeed. Any earlier failure creates no channel.
   - AC-3: The `state` is single use and short lived, belongs to the org and user that started it, and a replayed, expired, unknown or foreign `state` is rejected without calling ML.
   - AC-4: PKCE S256 is always used, and the verifier never leaves the server.
@@ -27,6 +27,13 @@
   - AC-6: A seller that already has an active channel is rejected with the conflict error of feature 024 (`ChannelAddressConflict`), which this feature shows as its own message and which names no other organization or user.
   - AC-7: Tokens and the client secret never appear in logs, error messages, Sentry events, redirects or pages. Errors carry only opaque identifiers.
   - AC-8: Only a user who may create channels in the org can start the flow or finish it.
+
+## Clarifications
+
+### Session 2026-12-04
+
+- Q: What are the initial switch values? → A: `post_sale_enabled` true and `pre_sale_enabled` false. Connecting the seller as its administrator is the merchant's consent for post-sale, and pre-sale is F2 and stays off. This differs from the design document, which creates both off.
+- Q: Who may connect a seller? → A: Anyone with `channels.channel_claim` (Administrators and Editors), as for every channel type. No extra role check and no new permission. "Channel admin" in this spec means a user with that permission.
 
 ## Scope in This Repository
 
@@ -72,7 +79,7 @@
 
 ### User Story 1 - The seller administrator connects the seller (Priority: P1)
 
-A project admin opens the channel claim page, picks Mercado Livre and sees that the account used must be the administrator of the seller account. They continue, sign in at ML, approve the application, and come back to Flows. Flows confirms the seller with ML and creates the channel. The project now has one active `ML` channel for that seller.
+A channel admin (a user with `channels.channel_claim`) opens the channel claim page, picks Mercado Livre and sees that the account used must be the administrator of the seller account. They continue, sign in at ML, approve the application, and come back to Flows. Flows confirms the seller with ML and creates the channel. The project now has one active `ML` channel for that seller.
 
 **Why this priority**: This is the only way to create the channel from the interface. Without it the work of feature 024 cannot be used.
 
@@ -113,7 +120,7 @@ Connections fail for ordinary reasons: the signed-in ML user is a collaborator a
 
 **Why this priority**: Most first attempts in a real project will hit one of these, especially the collaborator case. A vague error here is a support ticket.
 
-**Independent Test**: For each failure, run the flow with ML mocked to fail in that way and check the message shown, that no channel and no contact field was created, and that no token reached any log.
+**Independent Test**: For each failure, run the flow with ML mocked to fail in that way and check the message shown, that no active channel remains, that no contact field was created when the failure happened before the channel was created, and that no token reached any log.
 
 **Acceptance Scenarios**:
 
@@ -175,7 +182,7 @@ The channel config holds a grant to a third-party account. It must not leak thro
 - **FR-010**: The callback MUST confirm the seller with the ML account call using the new access token, and MUST refuse the connection when the confirmed seller id differs from the `user_id` of the token answer. It MUST read the nickname from that answer.
 - **FR-011**: The callback MUST create the channel only after FR-008 to FR-010 succeed, with `Channel.create`, type `ML`, the seller id as a numeric string for address, the nickname for name (seller id when there is no nickname, cut to the name limit), and the grant in the channel config.
 - **FR-012**: The channel config MUST hold the access token, the refresh token, the absolute expiry and the state of the grant, under the key names fixed in the contract, and MUST NOT hold the client id or the client secret.
-- **FR-013**: The channel config MUST hold the switches `post_sale_enabled` and `pre_sale_enabled`, both false, so that no inbound processing happens until a merchant turns them on (RP-05).
+- **FR-013**: The channel config MUST hold the switches `post_sale_enabled` set to true and `pre_sale_enabled` set to false at creation. Connecting the seller as its administrator is the consent for post-sale processing, and pre-sale (F2) stays off until a later feature turns it on. The screens to change the switches are RP-05.
 - **FR-014**: A seller that already has an active `ML` channel MUST be rejected with the conflict error of feature 024 (`ChannelAddressConflict`). The callback MUST map it to its own "already connected" message, which names no organization, user or channel.
 - **FR-015**: A collaborator that is not the seller administrator (`invalid_operator_user_id`, on the return or in the token exchange) MUST get a message that asks for the seller administrator, and no channel MUST be created.
 - **FR-016**: A cancelled authorization (`access_denied`) MUST send the user back to the claim page with a message that the connection was not completed. Any other provider error MUST map to a known message or to a generic one. Provider error text MUST NOT be shown to the user as it comes.
@@ -212,7 +219,7 @@ These values are decided here and read by Courier and by the later RP-04 job.
 | Channel address | The `user_id` returned by ML, as a numeric string |
 | Channel name | The ML nickname |
 | Permission | `channels.channel_claim` |
-| Config keys (fixed here, version 1 of the contract, pending confirmation by Courier CO-02 and RP-04) | `access_token`, `refresh_token`, `expires_at` (absolute UTC time), `oauth_provider` (`mercadolivre`), `oauth_status` (`active`), `post_sale_enabled` (false), `pre_sale_enabled` (false) |
+| Config keys (fixed here, version 1 of the contract, pending confirmation by Courier CO-02 and RP-04) | `access_token`, `refresh_token`, `expires_at` (absolute UTC time), `oauth_provider` (`mercadolivre`), `oauth_status` (`active`), `post_sale_enabled` (true), `pre_sale_enabled` (false) |
 
 ## Success Criteria *(mandatory)*
 
@@ -220,7 +227,7 @@ These values are decided here and read by Courier and by the later RP-04 job.
 
 - **SC-001**: In 100% of runs where the seller administrator completes the flow, exactly one active `ML` channel exists for that seller afterwards, with the confirmed seller id as address.
 - **SC-002**: In 100% of runs with a replayed, expired, unknown, missing or foreign `state`, no call to ML is made and no channel is created.
-- **SC-003**: In 100% of runs where ML fails in any step (collaborator, cancel, bad answer, timeout, seller mismatch), no channel and no contact field is created, and the user sees exactly one message that says what to do.
+- **SC-003**: In 100% of runs where ML fails in any step (collaborator, cancel, bad answer, timeout, seller mismatch), no active channel remains, no contact field is created when the failure happens before the channel is created (a failure in the activation of a new channel releases it, see the edge case), and the user sees exactly one message that says what to do.
 - **SC-004**: When two returns with the same `state` arrive at the same time, at most one reaches ML and at most one channel exists, in 100% of repeated runs.
 - **SC-005**: Across the channel page, the channel list, the v2 API channel endpoints, the captured logs and the captured error reports of a full connection, 0 occurrences of the access token, the refresh token, the client secret, the code or the verifier.
 - **SC-006**: In an environment without the ML application settings, 0 users are sent to ML, and the claim page does not offer Mercado Livre.
@@ -231,7 +238,7 @@ These values are decided here and read by Courier and by the later RP-04 job.
 
 | Acceptance criterion | How this repository proves it |
 |---|---|
-| AC-1 connection works | A full-flow test with ML mocked: claim page, start, return with a valid code and state, then check the channel (type, address, name, config keys and expiry), the redirect to the channel page and the seven fields. |
+| AC-1 connection works | A full-flow test with ML mocked: claim page, start, return with a valid code and state, then check the channel (type, address, name, config keys and expiry, `post_sale_enabled` true and `pre_sale_enabled` false), the redirect to the channel page and the seven fields. A second run as an Editor and a third as an Administrator prove the clarified roles (AC-8). |
 | AC-2 channel only after success | Tests where the exchange fails, the answer lacks a refresh token, the confirmation fails and the ids differ. Each asserts no channel and no field. |
 | AC-3 state rules | Tests for replayed, expired, unknown, missing and foreign `state` (other user, other org), each asserting that the ML mock was not called. A non-atomic test with two simultaneous returns for one `state` asserts at most one ML call and one channel. |
 | AC-4 PKCE | Test that the redirect carries a S256 challenge and no verifier, and that the verifier sent in the exchange is the one whose challenge was sent, and that the verifier never appears in a redirect or page. |
@@ -250,13 +257,13 @@ These values are decided here and read by Courier and by the later RP-04 job.
 
 - **State (decided in planning, research R3)**: the `state` is a random opaque value that keys a server-side attempt in the shared cache, as in the Outlook flow, and it carries no data. This gives the same protection as the signed `state` in the design document (org, user and nonce bound to the request) without a signing key, and it is single use by construction. The attempt lifetime is a named constant, 900 seconds as in Outlook.
 - **Config contract (decided in planning, research R7, open with Courier CO-02)**: the key names and the absolute expiry format are fixed in `contracts/claim-and-config.md` as version 1. Only the Courier confirmation is pending, and a change of names would touch the constants of the module only. `oauth_provider` and `oauth_status` reuse the names and the `active` value used by the Outlook config, so the later "needs reconnect" state (RP-04) can use the same value. The expiry is an absolute UTC time written as RFC 3339, which Courier can parse.
-- **Switches (decided in planning, research R8)**: the channel is created with both switches false, as the design document says. Until RP-05 gives a screen to turn them on, turning them on needs an operator change of the channel config. This is a known gap of this slice.
+- **Switches (clarified 2026-12-04, research R8)**: the channel is created with `post_sale_enabled` true and `pre_sale_enabled` false. This differs from the design document, which creates both off. The reason is that the pilot is post-sale and has no screen to turn the switch on until RP-05. The seller administrator has just authorized the application, so the connection is the consent. Courier must treat the switches as the source of truth and tolerate a missing key as off.
 - **Token exposure (checked in planning, research R13)**: the channel page, the channel list, the v2 API and the internal channel endpoints do not return the grant, and a privacy test guards each of them.
 - **Availability (decided in planning, research R9)**: the option is offered when the ML application settings are present, as the Outlook option is offered when its client id is present. No separate beta flag is added.
 - **Seller already connected in the same organization**: the conflict error is enough for this slice. Replacing the grant is RP-05.
 - **Only Brazil**: the authorize address is the Brazil one, as the design document says for the MVP. The seller id and the nickname come from the ML account call, and no site filter is applied.
 - **Redirect URI**: it is one value in configuration that must match the one registered in the ML application, character by character. It is not built from the request.
-- **Who may connect**: Flows checks the Flows permission `channels.channel_claim`. Whether the ML user is the seller administrator is decided by ML, and Flows reacts to the answer.
+- **Who may connect (clarified 2026-12-04)**: Flows checks the Flows permission `channels.channel_claim`, held by Administrators and Editors, and nothing more. An Editor can therefore take a seller for the platform, as with any other channel type. This is accepted. Whether the ML user is the seller administrator is decided by ML, and Flows reacts to the answer.
 - **The ML application exists in test only**: until FND-01, the whole feature is tested with ML mocked and nothing in it calls the real service.
 - **Tokens at rest**: the grant is stored in the channel config like the Outlook grant. Encrypting it is not in this slice.
 - **Peak load (Principle XII)**: connecting a seller is a rare, human-triggered action, at most a few per minute across the platform. Each connection makes 2 calls to ML and 1 channel creation. The attempt lives in the shared cache with a short lifetime, not in process memory, so web processes stay stateless. The feature adds no queue, process or migration.
