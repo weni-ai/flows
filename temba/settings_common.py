@@ -1421,6 +1421,14 @@ FACEBOOK_WEBHOOK_SECRET = os.environ.get("FACEBOOK_WEBHOOK_SECRET", "")
 APP_MICROSOFT_CLIENT_ID = os.environ.get("APP_MICROSOFT_CLIENT_ID", "")
 APP_MICROSOFT_CLIENT_SECRET = os.environ.get("APP_MICROSOFT_CLIENT_SECRET", "")
 
+# Mercado Livre seller connection. Leave these empty until the application exists at the Mercado Livre DevCenter and
+# the Courier version that reads the channel config is deployed. The secret is used only for the code exchange. The
+# redirect URI must equal, character by character, the one registered at Mercado Livre, for example
+# https://<public host>/channels/types/mercadolivre/callback
+APP_MERCADOLIVRE_CLIENT_ID = os.environ.get("APP_MERCADOLIVRE_CLIENT_ID", "")
+APP_MERCADOLIVRE_CLIENT_SECRET = os.environ.get("APP_MERCADOLIVRE_CLIENT_SECRET", "")
+APP_MERCADOLIVRE_REDIRECT_URI = os.environ.get("APP_MERCADOLIVRE_REDIRECT_URI", "")
+
 WHATSAPP_ADMIN_SYSTEM_USER_ID = os.environ.get("WHATSAPP_ADMIN_SYSTEM_USER_ID", "")
 WHATSAPP_ADMIN_SYSTEM_USER_TOKEN = os.environ.get("WHATSAPP_ADMIN_SYSTEM_USER_TOKEN", "")
 WHATSAPP_FACEBOOK_BUSINESS_ID = os.environ.get("WHATSAPP_FACEBOOK_BUSINESS_ID", "")

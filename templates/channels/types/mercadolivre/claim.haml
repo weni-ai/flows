@@ -1,0 +1,15 @@
+-extends "channels/channel_claim_form.html"
+-load i18n
+
+-block form
+  .card
+    -if configured
+      %p.mb-4
+        -trans "The Mercado Livre account that you sign in with must be the administrator of the seller account. Collaborator accounts cannot connect a seller."
+      %form(method="post" action="{% url 'channels.types.mercadolivre.start' %}" target="_top")
+        {% csrf_token %}
+        %button.button-primary(type="submit")
+          -trans "Continue with Mercado Livre"
+    -else
+      %p
+        -trans "Connecting Mercado Livre is not available in this environment."

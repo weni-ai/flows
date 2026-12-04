@@ -2319,6 +2319,36 @@ msgstr "El ID del vendedor es obligatorio."
 msgid "The seller id must be a number."
 msgstr "El ID del vendedor debe ser un número."
 
+msgid "Connect a Mercado Livre seller by signing in at Mercado Livre with its administrator account."
+msgstr "Conecta un vendedor de Mercado Livre iniciando sesión en Mercado Livre con su cuenta de administrador."
+
+msgid "Connect a Mercado Livre seller to receive and answer its post-sale messages."
+msgstr "Conecta un vendedor de Mercado Livre para recibir y responder sus mensajes de posventa."
+
+msgid "Your Mercado Livre sign-in expired or is not valid. Start the connection again."
+msgstr "Tu inicio de sesión en Mercado Livre venció o no es válido. Inicia la conexión de nuevo."
+
+msgid "The Mercado Livre connection was not completed. You can try again."
+msgstr "La conexión con Mercado Livre no se completó. Puedes intentarlo de nuevo."
+
+msgid "Connect with the administrator account of the Mercado Livre seller. Collaborator accounts cannot connect it."
+msgstr "Conéctate con la cuenta de administrador del vendedor de Mercado Livre. Las cuentas de colaborador no pueden conectarlo."
+
+msgid "Mercado Livre could not complete the connection. Try again."
+msgstr "Mercado Livre no pudo completar la conexión. Inténtalo de nuevo."
+
+msgid "This Mercado Livre seller is already connected."
+msgstr "Este vendedor de Mercado Livre ya está conectado."
+
+msgid "Connecting Mercado Livre is not available in this environment."
+msgstr "Conectar Mercado Livre no está disponible en este entorno."
+
+msgid "The Mercado Livre account that you sign in with must be the administrator of the seller account. Collaborator accounts cannot connect a seller."
+msgstr "La cuenta de Mercado Livre con la que inicias sesión debe ser la administradora de la cuenta del vendedor. Las cuentas de colaborador no pueden conectar un vendedor."
+
+msgid "Continue with Mercado Livre"
+msgstr "Continuar con Mercado Livre"
+
 msgid "Text"
 msgstr "Texto"
 

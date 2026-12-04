@@ -2319,6 +2319,36 @@ msgstr "ID-ul vânzătorului este obligatoriu."
 msgid "The seller id must be a number."
 msgstr "ID-ul vânzătorului trebuie să fie un număr."
 
+msgid "Connect a Mercado Livre seller by signing in at Mercado Livre with its administrator account."
+msgstr "Conectați un vânzător Mercado Livre autentificându-vă în Mercado Livre cu contul său de administrator."
+
+msgid "Connect a Mercado Livre seller to receive and answer its post-sale messages."
+msgstr "Conectați un vânzător Mercado Livre pentru a primi și a răspunde la mesajele sale post-vânzare."
+
+msgid "Your Mercado Livre sign-in expired or is not valid. Start the connection again."
+msgstr "Autentificarea dvs. în Mercado Livre a expirat sau nu este validă. Începeți conexiunea din nou."
+
+msgid "The Mercado Livre connection was not completed. You can try again."
+msgstr "Conexiunea cu Mercado Livre nu a fost finalizată. Puteți încerca din nou."
+
+msgid "Connect with the administrator account of the Mercado Livre seller. Collaborator accounts cannot connect it."
+msgstr "Conectați-vă cu contul de administrator al vânzătorului Mercado Livre. Conturile de colaborator nu îl pot conecta."
+
+msgid "Mercado Livre could not complete the connection. Try again."
+msgstr "Mercado Livre nu a putut finaliza conexiunea. Încercați din nou."
+
+msgid "This Mercado Livre seller is already connected."
+msgstr "Acest vânzător Mercado Livre este deja conectat."
+
+msgid "Connecting Mercado Livre is not available in this environment."
+msgstr "Conectarea Mercado Livre nu este disponibilă în acest mediu."
+
+msgid "The Mercado Livre account that you sign in with must be the administrator of the seller account. Collaborator accounts cannot connect a seller."
+msgstr "Contul Mercado Livre cu care vă autentificați trebuie să fie administratorul contului vânzătorului. Conturile de colaborator nu pot conecta un vânzător."
+
+msgid "Continue with Mercado Livre"
+msgstr "Continuați cu Mercado Livre"
+
 msgid "Text"
 msgstr "Text"
 
