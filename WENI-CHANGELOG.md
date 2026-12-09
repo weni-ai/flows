@@ -1,3 +1,7 @@
+3.116.1
+----------
+* fix: update weni-commons to 1.9.0a1. The 1.9.0a0 wheel failed on `import weni_commons.auth` with `ModuleNotFoundError: No module named 'weni_commons.auth.resolve'`, breaking every view that uses its authentication classes.
+
 3.116.0
 ----------
 * feat(security): provision SIP credentials in KubeVoIP for TPH channels. Creating a TPH channel creates its own scope, dial policy, route and SIP user through the Kubernetes API, and releasing it revokes them. Two internals endpoints return the connection data and issue a one-time password. Behind TPH_SIP_PROVISIONING_ENABLED (off by default). Needs the flows Role in the kubevoip namespace before enabling.

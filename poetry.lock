@@ -4728,14 +4728,14 @@ files = [
 
 [[package]]
 name = "weni-commons"
-version = "1.9.0a0"
+version = "1.9.0a1"
 description = "Weni's common utilities for Python backends"
 optional = false
 python-versions = "<4.0,>=3.8"
 groups = ["main"]
 files = [
-    {file = "weni_commons-1.9.0a0-py3-none-any.whl", hash = "sha256:1dfa1c381d5b564059d9bee0241f827e63054372d49286bc35345f65f14ad4fe"},
-    {file = "weni_commons-1.9.0a0.tar.gz", hash = "sha256:216206d444248097dee3a4404b120774334fcf652d5e2959c48639be34420af3"},
+    {file = "weni_commons-1.9.0a1-py3-none-any.whl", hash = "sha256:908cca3ce735102a473afb45b7268350ffc8de3f8fa024829dba33349e575f08"},
+    {file = "weni_commons-1.9.0a1.tar.gz", hash = "sha256:4605adffa777af6b51dd074a55ad4042401553681e364e5f60025c9c634b8bf7"},
 ]
 
 [package.dependencies]
@@ -5144,4 +5144,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.12"
-content-hash = "b3c5f2a71597266b1e8d6a8055db59848362b86ae7c63a23a73c038cd6b24ae5"
+content-hash = "73cef21cbde5cb4f6df25dad2a444d16c76b722f929f4e12891d2ac824f48751"
