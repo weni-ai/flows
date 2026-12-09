@@ -8745,6 +8745,14 @@ FAKE_EVENTS_IP = "203.0.113.50"
 FAKE_EVENTS_DETAIL = f"{FAKE_EVENTS_URL} {FAKE_EVENTS_ARN} account={FAKE_EVENTS_ACCOUNT} {FAKE_EVENTS_ENV}"
 
 
+def _raise_like_datalake_sdk(*args, **kwargs):
+    """The SDK raises Exception inside except, which sets __context__ and leaves __cause__ empty."""
+    try:
+        raise ConnectionError(FAKE_EVENTS_DETAIL)
+    except Exception:
+        raise Exception(f"Error querying events: {FAKE_EVENTS_DETAIL}")
+
+
 def _fake_datalake_exception(kind):
     if kind == "connection":
         error = Exception(f"Error querying events: {FAKE_EVENTS_DETAIL}")
@@ -9465,6 +9473,22 @@ class EventsErrorHardeningTest(APIJSONMixin, TembaTest):
                     self.assertIn("cause=ConnectionError", record.getMessage())
                     self.assertNotIn(FAKE_EVENTS_URL, record.getMessage())
                     self.assertFalse(any(item.levelno >= logging.ERROR for item in captured.records))
+
+    def test_implicit_exception_context_is_logged_without_its_message(self):
+        self.login(self.admin)
+        with patch("temba.api.v2.services.events.fetch_events_for_org") as mocked:
+            mocked.side_effect = _raise_like_datalake_sdk
+            with self.assertLogs(EVENTS_REPORT_LOGGER, level="WARNING") as captured:
+                response = self._get("api.v2.events", self._query())
+        self.assertEqual(500, response.status_code)
+        self.assertEqual({"error": EVENTS_QUERY_ERROR}, response.json())
+        _assert_no_internal_details(self, response)
+        self.assertEqual(1, len(captured.records))
+        record = captured.records[0]
+        self.assertIsNone(record.exc_info)
+        self.assertIn("outer=Exception", record.getMessage())
+        self.assertIn("cause=ConnectionError", record.getMessage())
+        self.assertNotIn(FAKE_EVENTS_URL, record.getMessage())
 
     def test_invalid_silver_table_is_rejected(self):
         cases = (

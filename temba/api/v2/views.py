@@ -5723,19 +5723,31 @@ EVENTS_QUERY_ERROR = "Error querying events."
 EVENTS_HEALTH_UNAVAILABLE = "get_events service is unavailable"
 
 
+def _next_exception(exc):
+    """The next exception in the chain. Explicit __cause__ wins; otherwise the implicit __context__.
+
+    The datalake SDK raises Exception inside except without ``from``, so the original error is __context__
+    and __cause__ is empty. ``raise X from Y`` sets __suppress_context__, and that context must stay out.
+    """
+    if exc.__cause__ is not None:
+        return exc.__cause__
+    if exc.__suppress_context__:
+        return None
+    return exc.__context__
+
+
 def _exception_type_chain(exc):
     """Type names only. Exception messages can carry internal URLs and identifiers, so they stay out of the log."""
-    outer = type(exc).__name__
-    causes = []
-    current = exc.__cause__
+    names = []
+    current = exc
     seen = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        causes.append(type(current).__name__)
-        current = current.__cause__
-    if not causes:
-        return f"outer={outer}"
-    return f"outer={outer} cause={','.join(causes)}"
+        names.append(type(current).__name__)
+        current = _next_exception(current)
+    if len(names) == 1:
+        return f"outer={names[0]}"
+    return f"outer={names[0]} cause={','.join(names[1:])}"
 
 
 def scrub_events_datalake_event(event, hint):
