@@ -2,6 +2,10 @@
 ----------
 * feat(security): provision SIP credentials in KubeVoIP for TPH channels. Creating a TPH channel creates its own scope, dial policy, route and SIP user through the Kubernetes API, and releasing it revokes them. Two internals endpoints return the connection data and issue a one-time password. Behind TPH_SIP_PROVISIONING_ENABLED (off by default). Needs the flows Role in the kubevoip namespace before enabling.
 
+3.115.4
+----------
+* test: add timezone parity and HAML template compilation tests as a safety net for the Django 5.2 upgrade (stage 0)
+
 3.115.3
 ----------
 * feat: update api gateway paths on endpoints, and updating new api gateway domain
