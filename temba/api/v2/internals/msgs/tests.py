@@ -16,15 +16,6 @@ from rest_framework import serializers
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from sentry_sdk.integrations.wsgi import SentryWsgiMiddleware
 
-import jwt
-import sentry_sdk
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from django_redis import get_redis_connection
-from redis.exceptions import ConnectionError as RedisConnectionError
-from rest_framework import serializers
-from rest_framework.permissions import AllowAny, IsAuthenticated
-
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.test import SimpleTestCase, override_settings

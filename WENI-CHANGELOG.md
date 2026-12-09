@@ -1,3 +1,7 @@
+3.116.0
+----------
+* feat(security): provision SIP credentials in KubeVoIP for TPH channels. Creating a TPH channel creates its own scope, dial policy, route and SIP user through the Kubernetes API, and releasing it revokes them. Two internals endpoints return the connection data and issue a one-time password. Behind TPH_SIP_PROVISIONING_ENABLED (off by default). Needs the flows Role in the kubevoip namespace before enabling.
+
 3.115.3
 ----------
 * feat: update api gateway paths on endpoints, and updating new api gateway domain
@@ -12,8 +16,8 @@
 
 3.115.0
 ----------
-* feat: accept media files inline (multipart) on WhatsApp broadcasts, public and internal endpoints
-* feat: added feature to validate Shopping Assistant components and support Idempotency-Key on internal messages stream endpoint.
+* feat: validate Shopping Assistant components and support Idempotency-Key on internal messages stream endpoint
+* fix: security — scope internal messages stream to the module JWT project and declare an explicit permission (SEC-03)
 
 3.114.0
 ----------
