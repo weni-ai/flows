@@ -9,6 +9,7 @@ import pytz
 import regex
 from rest_framework import serializers
 from rest_framework.utils.serializer_helpers import ReturnDict
+from weni_datalake_sdk.clients.redshift.events import valid_tables as sdk_silver_tables
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -2369,6 +2370,11 @@ class WhatsappFlowReadSerializer(ReadSerializer):
         )
 
 
+# Imported from the SDK rather than copied, so an upgrade that changes the silver tables changes what the
+# API accepts in the same change. Wrapped so the serializer cannot mutate the SDK's list.
+ALLOWED_SILVER_TABLES = tuple(sdk_silver_tables)
+
+
 class EventFilterSerializer(serializers.Serializer):
     date_start = serializers.DateTimeField(required=True)
     date_end = serializers.DateTimeField(required=True)
@@ -2387,7 +2393,22 @@ class EventFilterSerializer(serializers.Serializer):
     table = serializers.CharField(required=False)
 
     def validate(self, attrs):
-        # If silver is true, table is mandatory
-        if attrs.get("silver") and not attrs.get("table"):
-            raise serializers.ValidationError({"table": ["This field is required when silver=true."]})
+        # If silver is true, table is mandatory and must be one the datalake accepts.
+        if attrs.get("silver"):
+            table = attrs.get("table")
+            if not table:
+                raise serializers.ValidationError({"table": ["This field is required when silver=true."]})
+            if table not in ALLOWED_SILVER_TABLES:
+                allowed = ", ".join(ALLOWED_SILVER_TABLES)
+                raise serializers.ValidationError({"table": [f"Must be one of: {allowed}."]})
+        return attrs
+
+
+class EventGroupByFilterSerializer(EventFilterSerializer):
+    """Group-by counts require metadata_key. The list endpoints keep it optional."""
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        if not (attrs.get("metadata_key") or "").strip():
+            raise serializers.ValidationError({"metadata_key": ["This field is required."]})
         return attrs
