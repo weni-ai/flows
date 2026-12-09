@@ -1,9 +1,10 @@
 import itertools
-import os
+import logging
 from datetime import timedelta
 from enum import Enum
 from types import SimpleNamespace
 
+import sentry_sdk
 from rest_framework import generics, status, views
 from rest_framework.pagination import CursorPagination
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -27,7 +28,13 @@ from django.utils.translation import ugettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 
 from temba.api.models import APIToken, Resthook, ResthookSubscriber, WebHookEvent
-from temba.api.v2.broadcast_media import BroadcastMultiPartParser, payload_with_media, prepare_broadcast_request
+from temba.api.v2.broadcast_media import (
+    BroadcastMultiPartParser,
+    _redact_exception_messages,
+    correlation_identifier,
+    payload_with_media,
+    prepare_broadcast_request,
+)
 from temba.api.v2.broadcasts_statistics.views import BroadcastsStatisticsEndpoint
 from temba.api.v2.elasticsearch.views import ContactsElasticSearchEndpoint
 from temba.api.v2.pagination import FlowsPagination
@@ -60,6 +67,7 @@ from temba.orgs.models import OrgRole
 from temba.templates.models import Template, TemplateTranslation
 from temba.tickets.models import Ticket, Ticketer, Topic
 from temba.utils import splitting_getlist, str_to_bool
+from temba.utils.sentry import remove_request_body_and_frame_vars
 from temba.wpp_flows.models import WhatsappFlow
 from temba.wpp_products.models import Product
 
@@ -88,6 +96,7 @@ from .serializers import (
     ContactTemplateSerializerNew,
     ContactWriteSerializer,
     EventFilterSerializer,
+    EventGroupByFilterSerializer,
     ExternalServicesReadSerializer,
     FilterTemplateSerializer,
     FilterTemplateSerializerNew,
@@ -5708,6 +5717,89 @@ class WhatsappFlowsEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
+events_report_logger = logging.getLogger("temba.api.v2.events_reporting")
+
+EVENTS_QUERY_ERROR = "Error querying events."
+EVENTS_HEALTH_UNAVAILABLE = "get_events service is unavailable"
+
+
+def _exception_type_chain(exc):
+    """Type names only. Exception messages can carry internal URLs and identifiers, so they stay out of the log."""
+    outer = type(exc).__name__
+    causes = []
+    current = exc.__cause__
+    seen = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        causes.append(type(current).__name__)
+        current = current.__cause__
+    if not causes:
+        return f"outer={outer}"
+    return f"outer={outer} cause={','.join(causes)}"
+
+
+def scrub_events_datalake_event(event, hint):
+    """Drop everything on a datalake failure that can carry credentials, addresses or request filters.
+
+    Runs on this scope only. Production sends default PII, so the Django integration attaches every header, the
+    cookies, the query string and the user's e-mail, username and IP. The SDK's own exception text carries the
+    internal request, so the messages go too. Types and stack frames stay.
+    """
+    event = remove_request_body_and_frame_vars(event, hint)
+    event = _redact_exception_messages(event, hint)
+    request_info = event.get("request")
+    if isinstance(request_info, dict):
+        request_info.pop("query_string", None)
+        request_info.pop("cookies", None)
+        request_info.pop("headers", None)
+        request_info.pop("data", None)
+        env = request_info.get("env")
+        if isinstance(env, dict):
+            env.pop("REMOTE_ADDR", None)
+    user = event.get("user")
+    if isinstance(user, dict):
+        for key in ("email", "username", "ip_address"):
+            user.pop(key, None)
+    event.pop("breadcrumbs", None)
+    return event
+
+
+def report_events_datalake_failure(request, exc, endpoint, org):
+    """One Sentry event and one WARNING log for a datalake failure.
+
+    The log is a warning without the traceback on purpose. Production's logging integration turns an ERROR record
+    into a second Sentry event, and a traceback would repeat the exception messages this report exists to hide.
+    temba_exception_handler is not used: it answers with a plain-text body and would drop the error key.
+    """
+    user = getattr(request, "user", None)
+    user_id = getattr(user, "id", None)
+    project = getattr(org, "proj_uuid", None) if org is not None else None
+
+    with sentry_sdk.push_scope() as scope:
+        scope.set_tag("endpoint", endpoint)
+        scope.set_tag("org_id", "" if org is None else str(org.id))
+        scope.set_tag("project_uuid", "" if not project else str(project))
+        scope.set_tag("user_id", "" if not user_id else str(user_id))
+        scope.set_tag("correlation_id", correlation_identifier(request))
+        scope.add_event_processor(scrub_events_datalake_event)
+        sentry_sdk.capture_exception(exc)
+
+    events_report_logger.warning("events datalake query failed: endpoint=%s %s", endpoint, _exception_type_chain(exc))
+
+
+def events_query_error_response(request, exc, endpoint, org):
+    report_events_datalake_failure(request, exc, endpoint, org)
+    return Response({"error": EVENTS_QUERY_ERROR}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def events_health_error_response(request, exc, org):
+    report_events_datalake_failure(request, exc, "EventsHealthCheckEndpoint", org)
+    return Response(
+        {"status": "error", "message": EVENTS_HEALTH_UNAVAILABLE},
+        status=status.HTTP_503_SERVICE_UNAVAILABLE,
+    )
+
+
 class EventsEndpoint(BaseAPIView):
     permission = "orgs.org_api"
 
@@ -5726,8 +5818,8 @@ class EventsEndpoint(BaseAPIView):
             processed_events = fetch_events_for_org(user, **serializer.validated_data)
 
             return Response(processed_events)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            return events_query_error_response(request, exc, "EventsEndpoint", self.get_org())
 
     @classmethod
     def get_read_explorer(cls):
@@ -5784,8 +5876,8 @@ class EventsV2Endpoint(BaseAPIView):
             processed_events = fetch_events_for_org(request.user, **filters)
 
             return Response(processed_events)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            return events_query_error_response(request, exc, "EventsV2Endpoint", self.get_org())
 
     @classmethod
     def get_read_explorer(cls):
@@ -5823,7 +5915,7 @@ class EventsGroupByCountEndpoint(BaseAPIView):
     permission = "orgs.org_api"
 
     def get(self, request, *args, **kwargs):
-        serializer = EventFilterSerializer(data=request.query_params)
+        serializer = EventGroupByFilterSerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
 
         try:
@@ -5837,8 +5929,8 @@ class EventsGroupByCountEndpoint(BaseAPIView):
             processed_events = fetch_event_counts_for_org(user, **serializer.validated_data)
 
             return Response(processed_events)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            return events_query_error_response(request, exc, "EventsGroupByCountEndpoint", self.get_org())
 
     @classmethod
     def get_read_explorer(cls):
@@ -5871,46 +5963,47 @@ class EventsGroupByCountEndpoint(BaseAPIView):
         }
 
 
-class EventsHealthCheckEndpoint(views.APIView):
+class EventsHealthCheckEndpoint(BaseAPIView):
     """
-    Health check endpoint for get_events functionality.
-    Tests if the fetch_events_for_org service is working correctly.
-    Uses a project_id from environment variable EVENTS_HEALTH_CHECK_PROJECT_UUID.
-    Returns 200 if healthy, 503 if there's an error.
+    Health check for the datalake events path, for the same callers as the events endpoint.
+
+    It queries the caller's own project. An org without a project, or a request that resolves no org, is the
+    caller's configuration: the datalake is not called and nothing is sent to Sentry.
     """
 
-    permission_classes = []  # No authentication required for health checks
+    permission = "orgs.org_api"
 
     def get(self, request, *args, **kwargs):
-        try:
-            # Get project_id from environment variable (assumed to be valid UUID string)
-            project_id = os.environ.get("EVENTS_HEALTH_CHECK_PROJECT_UUID")
+        org = self.get_org()
+        # str(None) is "None", which the SDK treats as a present project, so reject it before the call.
+        if org is None or not org.proj_uuid:
+            reason = "no_org" if org is None else "no_project"
+            events_report_logger.warning(
+                "events health check skipped: reason=%s org_id=%s",
+                reason,
+                "" if org is None else org.id,
+            )
+            return Response(
+                {"status": "error", "message": EVENTS_HEALTH_UNAVAILABLE},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
-            # Prepare minimal test parameters (last 24 hours, limit 1 for quick check)
+        try:
             date_end = timezone.now()
             date_start = date_end - timedelta(hours=24)
-
-            # Format dates as UTC ISO strings with Z suffix
             date_start_str = date_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
             date_end_str = date_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
-            # Check if events are available for this project
             dl_get_events(
-                project=project_id,
+                project=str(org.proj_uuid),
                 date_start=date_start_str,
                 date_end=date_end_str,
                 limit=1,
             )
 
-            # If we got here without exception, the service is working
             return Response(
                 {"status": "healthy", "message": "get_events service is operational"},
                 status=status.HTTP_200_OK,
             )
-
-        except Exception as e:
-            # Return 503 if there's any error
-            return Response(
-                {"status": "error", "message": str(e)},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+        except Exception as exc:
+            return events_health_error_response(request, exc, org)

@@ -1,8 +1,10 @@
 import base64
 import hashlib
+import logging
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ from urllib.parse import quote_plus
 
 import iso8601
 import pytz
+import sentry_sdk
 from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
 from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
@@ -18,7 +21,10 @@ from rest_framework import serializers
 from rest_framework.exceptions import ParseError
 from rest_framework.request import Request
 from rest_framework.test import APIClient, APIRequestFactory
+from sentry_sdk.integrations.django import DjangoIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from weni_commons.auth import SessionContext, SessionUser
+from weni_datalake_sdk.clients.redshift.events import valid_tables
 
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser, Group, Permission, User
@@ -1145,7 +1151,11 @@ class APITest(APIJSONMixin, TembaTest):
         factory = APIRequestFactory()
         django_request = factory.get(
             "/api/v2/events_group_by.json",
-            data={"date_start": "2025-01-01T00:00:00Z", "date_end": "2025-01-02T00:00:00Z"},
+            data={
+                "date_start": "2025-01-01T00:00:00Z",
+                "date_end": "2025-01-02T00:00:00Z",
+                "metadata_key": "channel",
+            },
         )
         view = EventsGroupByCountEndpoint()
         view.format_kwarg = None
@@ -8721,6 +8731,62 @@ class WhatsappFlowsEndpointViewSetTest(TembaTest):
         self.assertEqual(response.status_code, 200)
 
 
+EVENTS_REPORT_LOGGER = "temba.api.v2.events_reporting"
+EVENTS_QUERY_ERROR = "Error querying events."
+EVENTS_HEALTH_ERROR = "get_events service is unavailable"
+
+# Invented values. Nothing here is a real host, account, secret or phone number.
+FAKE_EVENTS_PHONE = "5550000199"
+FAKE_EVENTS_URL = "https://datalake.invalid/query?contact_urn=5550000199"
+FAKE_EVENTS_ARN = "arn:aws:secretsmanager:region:000000000000:secret:not-a-real-secret"
+FAKE_EVENTS_ACCOUNT = "000000000000"
+FAKE_EVENTS_ENV = "EXAMPLE_MISSING_CONFIG"
+FAKE_EVENTS_IP = "203.0.113.50"
+FAKE_EVENTS_DETAIL = f"{FAKE_EVENTS_URL} {FAKE_EVENTS_ARN} account={FAKE_EVENTS_ACCOUNT} {FAKE_EVENTS_ENV}"
+
+
+def _fake_datalake_exception(kind):
+    if kind == "connection":
+        error = Exception(f"Error querying events: {FAKE_EVENTS_DETAIL}")
+        error.__cause__ = ConnectionError(FAKE_EVENTS_DETAIL)
+        return error
+    if kind == "upstream":
+        return Exception(f"upstream status 503 {FAKE_EVENTS_DETAIL}")
+    if kind == "access_denied":
+        return Exception(f"AccessDenied {FAKE_EVENTS_DETAIL}")
+    if kind == "missing_config":
+        return Exception(f"missing configuration {FAKE_EVENTS_DETAIL}")
+    raise AssertionError(kind)
+
+
+def _assert_no_internal_details(test, response):
+    body = response.content.decode()
+    for secret in (
+        FAKE_EVENTS_URL,
+        FAKE_EVENTS_ARN,
+        FAKE_EVENTS_ACCOUNT,
+        FAKE_EVENTS_PHONE,
+        FAKE_EVENTS_ENV,
+        FAKE_EVENTS_IP,
+    ):
+        test.assertNotIn(secret, body)
+
+
+@contextmanager
+def _capture_production_sentry():
+    """A Sentry client configured as production: Django, logging integration and default PII."""
+    events = []
+    client = sentry_sdk.Client(
+        dsn="https://key@sentry.example.invalid/1",
+        integrations=[DjangoIntegration(), LoggingIntegration()],
+        send_default_pii=True,
+        include_local_variables=True,
+        before_send=lambda event, hint: events.append(event) or None,
+    )
+    with sentry_sdk.Hub(client):
+        yield events
+
+
 class EventsEndpointTest(APITest):
     @patch("temba.api.v2.services.events.fetch_events_for_org")
     def test_events_endpoint(self, mock_fetch_events_for_org):
@@ -8779,7 +8845,7 @@ class EventsEndpointTest(APITest):
 
         start_date = "2024-01-01T00:00:00Z"
         end_date = "2024-01-31T23:59:59Z"
-        query = f"date_start={start_date}&date_end={end_date}&silver=true&table=my_table"
+        query = f"date_start={start_date}&date_end={end_date}&silver=true&table=topics"
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 200)
@@ -8787,7 +8853,7 @@ class EventsEndpointTest(APITest):
         mock_fetch_events_for_org.assert_called_once()
         _, call_kwargs = mock_fetch_events_for_org.call_args
         self.assertTrue(call_kwargs["silver"])  # boolean
-        self.assertEqual(call_kwargs["table"], "my_table")
+        self.assertEqual(call_kwargs["table"], "topics")
 
     @patch("temba.api.v2.services.events.dl_get_events")
     def test_json_payload_parsing(self, mock_dl_get_events):
@@ -8830,8 +8896,7 @@ class EventsEndpointTest(APITest):
         self.org.proj_uuid = uuid.uuid4()
         self.org.save()
 
-        error_message = "Something went wrong"
-        mock_fetch_events_for_org.side_effect = Exception(error_message)
+        mock_fetch_events_for_org.side_effect = _fake_datalake_exception("connection")
 
         self.login(self.admin)
         start_date = "2024-01-01T00:00:00Z"
@@ -8840,7 +8905,8 @@ class EventsEndpointTest(APITest):
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json(), {"error": error_message})
+        self.assertEqual(response.json(), {"error": EVENTS_QUERY_ERROR})
+        _assert_no_internal_details(self, response)
 
     @patch("temba.api.v2.services.events.dl_get_events")
     def test_non_json_string_in_payload(self, mock_dl_get_events):
@@ -8979,7 +9045,7 @@ class EventsV2EndpointTest(APITest):
 
         start_date = "2024-01-01T00:00:00Z"
         end_date = "2024-01-31T23:59:59Z"
-        query = f"date_start={start_date}&date_end={end_date}&silver=true&table=my_table"
+        query = f"date_start={start_date}&date_end={end_date}&silver=true&table=topics"
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 200)
@@ -8987,7 +9053,7 @@ class EventsV2EndpointTest(APITest):
         mock_fetch_events_for_org.assert_called_once()
         _, call_kwargs = mock_fetch_events_for_org.call_args
         self.assertTrue(call_kwargs["silver"])
-        self.assertEqual(call_kwargs["table"], "my_table")
+        self.assertEqual(call_kwargs["table"], "topics")
 
     @patch("temba.api.v2.services.events.dl_get_events")
     def test_events_v2_json_payload_parsing(self, mock_dl_get_events):
@@ -9030,8 +9096,7 @@ class EventsV2EndpointTest(APITest):
         self.org.proj_uuid = uuid.uuid4()
         self.org.save()
 
-        error_message = "Something went wrong"
-        mock_fetch_events_for_org.side_effect = Exception(error_message)
+        mock_fetch_events_for_org.side_effect = _fake_datalake_exception("access_denied")
 
         self.login(self.admin)
         start_date = "2024-01-01T00:00:00Z"
@@ -9040,7 +9105,8 @@ class EventsV2EndpointTest(APITest):
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json(), {"error": error_message})
+        self.assertEqual(response.json(), {"error": EVENTS_QUERY_ERROR})
+        _assert_no_internal_details(self, response)
 
     @patch("temba.api.v2.services.events.dl_get_events")
     def test_events_v2_non_json_string_in_payload(self, mock_dl_get_events):
@@ -9108,7 +9174,7 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
 
         start_date = "2024-01-01T00:00:00Z"
         end_date = "2024-01-31T23:59:59Z"
-        query = f"date_start={start_date}&date_end={end_date}"
+        query = f"date_start={start_date}&date_end={end_date}&metadata_key=channel"
 
         response = self.fetchJSON(url, query)
 
@@ -9149,7 +9215,7 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
 
         start_date = "2024-01-01T00:00:00Z"
         end_date = "2024-01-31T23:59:59Z"
-        query = f"date_start={start_date}&date_end={end_date}"
+        query = f"date_start={start_date}&date_end={end_date}&metadata_key=channel"
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 200)
@@ -9166,7 +9232,7 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
         self.login(self.admin)
         start_date = "2024-01-01T00:00:00Z"
         end_date = "2024-01-31T23:59:59Z"
-        query = f"date_start={start_date}&date_end={end_date}"
+        query = f"date_start={start_date}&date_end={end_date}&metadata_key=channel"
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 200)
@@ -9178,17 +9244,17 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
         self.org.proj_uuid = uuid.uuid4()
         self.org.save()
 
-        error_message = "Something went wrong"
-        mock_fetch_event_counts_for_org.side_effect = Exception(error_message)
+        mock_fetch_event_counts_for_org.side_effect = _fake_datalake_exception("upstream")
 
         self.login(self.admin)
         start_date = "2024-01-01T00:00:00Z"
         end_date = "2024-01-31T23:59:59Z"
-        query = f"date_start={start_date}&date_end={end_date}"
+        query = f"date_start={start_date}&date_end={end_date}&metadata_key=channel"
 
         response = self.fetchJSON(url, query)
         self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.json(), {"error": error_message})
+        self.assertEqual(response.json(), {"error": EVENTS_QUERY_ERROR})
+        _assert_no_internal_details(self, response)
 
     @patch("temba.api.v2.services.events.dl_get_events_count_by_group")
     def test_non_json_string_in_payload_group_by_count(self, mock_dl_get_events_count_by_group):
@@ -9199,7 +9265,7 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
         mock_dl_get_events_count_by_group.return_value = [{"key": "non-json-string"}]
 
         url = reverse("api.v2.events_group_by")
-        query = "date_start=2025-06-03T00:00:00Z&date_end=2025-06-20T23:59:59Z"
+        query = "date_start=2025-06-03T00:00:00Z&date_end=2025-06-20T23:59:59Z&metadata_key=channel"
 
         response = self.fetchJSON(url, query)
 
@@ -9215,7 +9281,7 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
         mock_dl_get_events_count_by_group.return_value = [{"key_int": 123, "key_bool": False, "key_none": None}]
 
         url = reverse("api.v2.events_group_by")
-        query = "date_start=2025-06-03T00:00:00Z&date_end=2025-06-20T23:59:59Z"
+        query = "date_start=2025-06-03T00:00:00Z&date_end=2025-06-20T23:59:59Z&metadata_key=channel"
 
         response = self.fetchJSON(url, query)
 
@@ -9226,47 +9292,272 @@ class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
 class EventsHealthCheckEndpointTest(APITest):
     @patch("temba.api.v2.views.dl_get_events")
     def test_health_check_success(self, mock_dl_get_events):
-        """Test successful health check"""
+        """Test successful health check for an authenticated caller, against that caller's project."""
         url = reverse("api.v2.events_healthcheck")
-        project_id = "123e4567-e89b-12d3-a456-426614174000"
+        self.org.proj_uuid = uuid.uuid4()
+        self.org.save()
 
         mock_dl_get_events.return_value = []
 
-        with patch.dict("os.environ", {"EVENTS_HEALTH_CHECK_PROJECT_UUID": project_id}):
-            response = self.fetchJSON(url)
+        self.login(self.admin)
+        response = self.fetchJSON(url)
 
         self.assertEqual(response.status_code, 200)
         data = response.json()
         self.assertEqual(data["status"], "healthy")
         self.assertEqual(data["message"], "get_events service is operational")
 
-        # Verify that dl_get_events was called with correct parameters
         mock_dl_get_events.assert_called_once()
         call_kwargs = mock_dl_get_events.call_args[1]
-        self.assertEqual(call_kwargs["project"], project_id)
+        self.assertEqual(call_kwargs["project"], str(self.org.proj_uuid))
         self.assertIn("date_start", call_kwargs)
         self.assertIn("date_end", call_kwargs)
         self.assertEqual(call_kwargs["limit"], 1)
-        # Verify date format (should end with Z)
         self.assertTrue(call_kwargs["date_start"].endswith("Z"))
         self.assertTrue(call_kwargs["date_end"].endswith("Z"))
 
     @patch("temba.api.v2.views.dl_get_events")
     def test_health_check_service_error(self, mock_dl_get_events):
-        """Test health check when dl_get_events raises an exception"""
+        """A datalake failure returns the fixed 503 body and none of the exception text."""
         url = reverse("api.v2.events_healthcheck")
-        project_id = "123e4567-e89b-12d3-a456-426614174000"
+        self.org.proj_uuid = uuid.uuid4()
+        self.org.save()
 
-        # Make dl_get_events raise an exception
-        mock_dl_get_events.side_effect = Exception("Service unavailable")
+        mock_dl_get_events.side_effect = _fake_datalake_exception("missing_config")
 
-        with patch.dict("os.environ", {"EVENTS_HEALTH_CHECK_PROJECT_UUID": project_id}):
-            response = self.fetchJSON(url)
+        self.login(self.admin)
+        response = self.fetchJSON(url)
 
         self.assertEqual(response.status_code, 503)
-        data = response.json()
-        self.assertEqual(data["status"], "error")
-        self.assertIn("Service unavailable", data["message"])
+        self.assertEqual(response.json(), {"status": "error", "message": EVENTS_HEALTH_ERROR})
+        _assert_no_internal_details(self, response)
+
+
+class EventsErrorHardeningTest(APIJSONMixin, TembaTest):
+    def setUp(self):
+        super().setUp()
+        # Same as APITest: a request that reports an exception must not poison the test transaction.
+        connection.settings_dict["ATOMIC_REQUESTS"] = False
+        self.org.proj_uuid = uuid.uuid4()
+        self.org.save()
+        self.admin.email = "events-admin@example.invalid"
+        self.admin.save(update_fields=["email"])
+
+    def tearDown(self):
+        connection.settings_dict["ATOMIC_REQUESTS"] = True
+        super().tearDown()
+
+    def _query(self, group_by=False):
+        query = (
+            "date_start=2024-01-01T00:00:00Z&date_end=2024-01-31T23:59:59Z"
+            f"&contact_urn=whatsapp:{FAKE_EVENTS_PHONE}&value={FAKE_EVENTS_PHONE}"
+        )
+        if group_by:
+            query += "&metadata_key=channel"
+        return query
+
+    def _get(self, url_name, query=None, **headers):
+        url = reverse(url_name) + ".json"
+        if query:
+            url += "?" + query
+        headers.setdefault("HTTP_X_FORWARDED_HTTPS", "https")
+        return self.client.get(url, content_type="application/json", **headers)
+
+    def test_failure_responses_hide_exception_text(self):
+        cases = (
+            ("api.v2.events", "temba.api.v2.services.events.fetch_events_for_org", False, 500),
+            ("api.v2.events_v2", "temba.api.v2.services.events.fetch_events_for_org", False, 500),
+            ("api.v2.events_group_by", "temba.api.v2.services.events.fetch_event_counts_for_org", True, 500),
+            ("api.v2.events_healthcheck", "temba.api.v2.views.dl_get_events", False, 503),
+        )
+        for url_name, target, group_by, status_code in cases:
+            for kind in ("upstream", "connection", "access_denied", "missing_config"):
+                with self.subTest(url_name=url_name, kind=kind):
+                    self.login(self.admin)
+                    with patch(target) as mocked:
+                        mocked.side_effect = _fake_datalake_exception(kind)
+                        response = self._get(url_name, self._query(group_by))
+                    self.assertEqual(status_code, response.status_code)
+                    if status_code == 500:
+                        self.assertEqual({"error": EVENTS_QUERY_ERROR}, response.json())
+                    else:
+                        self.assertEqual({"status": "error", "message": EVENTS_HEALTH_ERROR}, response.json())
+                    _assert_no_internal_details(self, response)
+
+    def _assert_scrubbed(self, event, token, session_key, correlation_id, endpoint):
+        text = repr(event)
+        secrets = (
+            FAKE_EVENTS_URL,
+            FAKE_EVENTS_ARN,
+            FAKE_EVENTS_ACCOUNT,
+            FAKE_EVENTS_PHONE,
+            FAKE_EVENTS_ENV,
+            FAKE_EVENTS_IP,
+            token,
+            session_key,
+            self.admin.email,
+        )
+        for secret in secrets:
+            if secret:
+                self.assertNotIn(secret, text)
+        request_info = event.get("request") or {}
+        self.assertNotIn("headers", request_info)
+        self.assertNotIn("cookies", request_info)
+        self.assertNotIn("query_string", request_info)
+        self.assertNotIn("REMOTE_ADDR", request_info.get("env") or {})
+        self.assertNotIn("breadcrumbs", event)
+        for exception in event.get("exception", {}).get("values", []):
+            self.assertFalse(exception.get("value"))
+            frames = (exception.get("stacktrace") or {}).get("frames") or []
+            for frame in frames:
+                self.assertNotIn("vars", frame)
+        self.assertEqual({"id": str(self.admin.id)}, event.get("user"))
+        tags = event["tags"]
+        self.assertEqual(endpoint, tags["endpoint"])
+        self.assertEqual(str(self.org.id), str(tags["org_id"]))
+        self.assertEqual(str(self.org.proj_uuid), tags["project_uuid"])
+        self.assertEqual(str(self.admin.id), str(tags["user_id"]))
+        self.assertEqual(correlation_id, tags["correlation_id"])
+
+    def test_failure_reports_one_scrubbed_event_and_one_warning(self):
+        cases = (
+            ("api.v2.events", "temba.api.v2.services.events.fetch_events_for_org", False, "EventsEndpoint"),
+            ("api.v2.events_v2", "temba.api.v2.services.events.fetch_events_for_org", False, "EventsV2Endpoint"),
+            (
+                "api.v2.events_group_by",
+                "temba.api.v2.services.events.fetch_event_counts_for_org",
+                True,
+                "EventsGroupByCountEndpoint",
+            ),
+            ("api.v2.events_healthcheck", "temba.api.v2.views.dl_get_events", False, "EventsHealthCheckEndpoint"),
+        )
+        token = APIToken.get_or_create(self.org, self.admin, Group.objects.get(name="Administrators"))
+        long_correlation_id = "c" * 129
+        for url_name, target, group_by, endpoint in cases:
+            for mode in ("token", "session"):
+                with self.subTest(url_name=url_name, mode=mode):
+                    self.client.logout()
+                    headers = {"HTTP_X_FORWARDED_FOR": FAKE_EVENTS_IP}
+                    if mode == "token":
+                        headers["HTTP_AUTHORIZATION"] = f"Token {token.key}"
+                        headers["HTTP_X_REQUEST_ID"] = "req-events-1"
+                        correlation_id = "req-events-1"
+                        session_key = ""
+                    else:
+                        self.login(self.admin)
+                        headers["HTTP_X_REQUEST_ID"] = long_correlation_id
+                        correlation_id = "c" * 128
+                        session_key = self.client.cookies[settings.SESSION_COOKIE_NAME].value
+                    with patch(target) as mocked:
+                        mocked.side_effect = _fake_datalake_exception("connection")
+                        with _capture_production_sentry() as events:
+                            with self.assertLogs(EVENTS_REPORT_LOGGER, level="WARNING") as captured:
+                                response = self._get(url_name, self._query(group_by), **headers)
+                    self.assertIn(response.status_code, (500, 503))
+                    self.assertEqual(1, len(events))
+                    self._assert_scrubbed(events[0], token.key, session_key, correlation_id, endpoint)
+                    self.assertNotIn(long_correlation_id, repr(events[0]))
+                    self.assertEqual(1, len(captured.records))
+                    record = captured.records[0]
+                    self.assertEqual(logging.WARNING, record.levelno)
+                    self.assertIsNone(record.exc_info)
+                    self.assertIn("outer=Exception", record.getMessage())
+                    self.assertIn("cause=ConnectionError", record.getMessage())
+                    self.assertNotIn(FAKE_EVENTS_URL, record.getMessage())
+                    self.assertFalse(any(item.levelno >= logging.ERROR for item in captured.records))
+
+    def test_invalid_silver_table_is_rejected(self):
+        cases = (
+            ("api.v2.events", "temba.api.v2.services.events.fetch_events_for_org", False),
+            ("api.v2.events_v2", "temba.api.v2.services.events.fetch_events_for_org", False),
+            ("api.v2.events_group_by", "temba.api.v2.services.events.fetch_event_counts_for_org", True),
+        )
+        self.login(self.admin)
+        for url_name, target, group_by in cases:
+            with self.subTest(url_name=url_name):
+                query = self._query(group_by) + "&silver=true&table=not_a_real_table"
+                with patch(target) as mocked:
+                    response = self._get(url_name, query)
+                self.assertEqual(400, response.status_code)
+                self.assertIn("table", response.json())
+                self.assertIn("topics", str(response.json()["table"]))
+                mocked.assert_not_called()
+
+    def test_every_sdk_silver_table_is_accepted(self):
+        self.login(self.admin)
+        for table in valid_tables:
+            with self.subTest(table=table):
+                with patch("temba.api.v2.services.events.fetch_events_for_org", return_value=[]) as mocked:
+                    response = self._get("api.v2.events", self._query() + f"&silver=true&table={table}")
+                self.assertEqual(200, response.status_code, response.content)
+                self.assertEqual(table, mocked.call_args.kwargs["table"])
+
+    def test_silver_false_ignores_unknown_table(self):
+        self.login(self.admin)
+        with patch("temba.api.v2.services.events.fetch_events_for_org", return_value=[]) as mocked:
+            response = self._get("api.v2.events", self._query() + "&silver=false&table=not_a_real_table")
+        self.assertEqual(200, response.status_code)
+        mocked.assert_called_once()
+
+    def test_group_by_requires_metadata_key(self):
+        self.login(self.admin)
+        target = "temba.api.v2.services.events.fetch_event_counts_for_org"
+        queries = (self._query(False), self._query(False) + "&metadata_key=")
+        for query in queries:
+            with self.subTest(query=query):
+                with patch(target) as mocked:
+                    response = self._get("api.v2.events_group_by", query)
+                self.assertEqual(400, response.status_code)
+                self.assertIn("metadata_key", response.json())
+                mocked.assert_not_called()
+
+    def test_events_keeps_metadata_key_optional(self):
+        self.login(self.admin)
+        with patch("temba.api.v2.services.events.fetch_events_for_org", return_value=[{"event": "ok"}]):
+            response = self._get("api.v2.events", self._query(False))
+        self.assertEqual(200, response.status_code)
+        self.assertEqual([{"event": "ok"}], response.json())
+
+    @patch("temba.api.v2.views.dl_get_events")
+    def test_health_check_requires_events_permission(self, mock_dl_get_events):
+        mock_dl_get_events.return_value = []
+        url = reverse("api.v2.events_healthcheck")
+        self.client.logout()
+        self.assertEqual(403, self.fetchJSON(url).status_code)
+        self.login(self.non_org_user)
+        self.assertEqual(403, self.fetchJSON(url).status_code)
+        mock_dl_get_events.assert_not_called()
+        APITest.assertEndpointAccess(self, url)
+
+    @patch("temba.api.v2.views.dl_get_events")
+    def test_health_check_without_project_skips_datalake(self, mock_dl_get_events):
+        self.org.proj_uuid = None
+        self.org.save()
+        self.login(self.admin)
+        with _capture_production_sentry() as events:
+            with self.assertLogs(EVENTS_REPORT_LOGGER, level="WARNING") as captured:
+                response = self._get("api.v2.events_healthcheck")
+        self.assertEqual(503, response.status_code)
+        self.assertEqual({"status": "error", "message": EVENTS_HEALTH_ERROR}, response.json())
+        mock_dl_get_events.assert_not_called()
+        self.assertEqual([], events)
+        self.assertIn("reason=no_project", captured.records[0].getMessage())
+        self.assertIn(str(self.org.id), captured.records[0].getMessage())
+
+    @override_settings(JWT_PUBLIC_KEY="fake-public-key")
+    @patch("temba.api.auth.jwt.jwt.decode", return_value={"role": "viewer"})
+    @patch("temba.api.v2.views.dl_get_events")
+    def test_health_check_without_org_skips_datalake(self, mock_dl_get_events, mock_decode):
+        self.client.logout()
+        with _capture_production_sentry() as events:
+            with self.assertLogs(EVENTS_REPORT_LOGGER, level="WARNING") as captured:
+                response = self._get("api.v2.events_healthcheck", HTTP_AUTHORIZATION="Bearer not-a-real-jwt")
+        self.assertEqual(503, response.status_code)
+        self.assertEqual({"status": "error", "message": EVENTS_HEALTH_ERROR}, response.json())
+        mock_dl_get_events.assert_not_called()
+        mock_decode.assert_called()
+        self.assertEqual([], events)
+        self.assertIn("reason=no_org", captured.records[0].getMessage())
 
 
 class EventsServiceTest(APITest):
