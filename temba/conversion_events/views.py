@@ -1,5 +1,7 @@
 import logging
-from datetime import datetime
+import math
+import re
+from datetime import datetime, timezone as dt_timezone
 
 import requests
 from rest_framework import viewsets
@@ -9,14 +11,68 @@ from weni_datalake_sdk.paths.events_path import EventPath
 from django.conf import settings
 from django.http import JsonResponse
 
-from .jwt_auth import JWTModuleAuthMixin
+from .courier_auth import ConversionEventAuthMixin
 from .models import CTWA
 from .serializers import ConversionEventSerializer
+from .urns import whatsapp_urn_variants
+
+COURIER_ONLY_EVENT_TYPES = {"conversation_started"}
+
+CTWA_DATALAKE_VALUE_MAP = {
+    "conversation_started": "conversation_started",
+    "lead": "lead_qualified",
+    "purchase": "purchase_completed",
+}
+
+META_EVENT_NAME_MAP = {"lead": "LeadSubmitted", "purchase": "Purchase"}
+
+# Keeps today's conversion behaviour; channel wa_currency is a later cut.
+DEFAULT_PURCHASE_CURRENCY = "BRL"
 
 logger = logging.getLogger(__name__)
 
+_ACCESS_TOKEN_IN_MESSAGE = re.compile(r"access_token\s*=", re.IGNORECASE)
 
-class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
+
+def _meta_error_safe_message(meta_error):
+    """Strip secrets from a Meta error string for logs/API responses (e.g. URL query from str(e))."""
+    if not meta_error:
+        return "Meta request failed"
+    if _ACCESS_TOKEN_IN_MESSAGE.search(meta_error):
+        return "Meta request failed"
+    return meta_error
+
+
+def parse_purchase_value(value):
+    """Parse a purchase payload *value* for Meta custom_data and CTWA Datalake order_value.
+
+    Returns a finite float, or None when the value is missing, unparsable, or non-finite (NaN/inf).
+    """
+    try:
+        parsed = float(value)
+    except (ValueError, TypeError) as exc:
+        logger.warning(
+            "Invalid value format in purchase event: %s",
+            str(exc),
+            extra={"error": str(exc)},
+        )
+        return None
+    if not math.isfinite(parsed):
+        logger.warning("Non-finite value in purchase event")
+        return None
+    return parsed
+
+
+def format_datalake_event_date(dt):
+    """Return an ISO-8601 UTC string for weni_datalake_sdk send_event_data."""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=dt_timezone.utc)
+    else:
+        dt = dt.astimezone(dt_timezone.utc)
+    return dt.isoformat().replace("+00:00", "Z")
+
+
+class ConversionEventView(ConversionEventAuthMixin, viewsets.ModelViewSet):
     """
     API endpoint to receive conversion events (lead/purchase)
     and send to Meta Conversion API and/or Weni Datalake
@@ -51,22 +107,30 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
             contact_urn = validated_data["contact_urn"]
             payload = validated_data.get("payload", {})
 
+            if self.courier_authenticated and event_type not in COURIER_ONLY_EVENT_TYPES:
+                return JsonResponse(
+                    {
+                        "error": "Forbidden",
+                        "detail": "Fixed token authentication is only allowed for conversation_started events",
+                    },
+                    status=403,
+                )
+
             # Get CTWA data for Meta sending
             ctwa_data = self._get_ctwa_data(channel_uuid, contact_urn)
             meta_success = None
             meta_error = None
+            dataset_id = None
 
-            # If we have CTWA data, try to send to Meta
-            if ctwa_data:
+            # Meta CAPI requires ctwa_clid; conversation_started is Datalake-only
+            if event_type != "conversation_started" and ctwa_data and ctwa_data.ctwa_clid:
                 dataset_id = self._get_channel_dataset_id(channel_uuid)
                 if dataset_id:
-                    # Build payload for Meta Conversion API
                     meta_payload = self._build_meta_payload(
                         event_type,
                         ctwa_data,
                         payload,
                     )
-                    # Send to Meta
                     meta_success, meta_error = self._send_to_meta(meta_payload, dataset_id)
 
             # Always send to Datalake regardless of CTWA status
@@ -91,9 +155,12 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
                     status=200,
                 )
             elif datalake_success:  # If Datalake succeeds but Meta failed or wasn't attempted
-                if ctwa_data and dataset_id:  # Meta was attempted but failed
+                if ctwa_data and ctwa_data.ctwa_clid and dataset_id:  # Meta was attempted but failed
                     logger.warning(
-                        f"[PARTIAL] Datalake succeeded but Meta failed for event {event_type} on channel {channel_uuid}. Meta error: {meta_error}"
+                        "[PARTIAL] Datalake succeeded but Meta failed for event %s on channel %s. Meta error: %s",
+                        event_type,
+                        channel_uuid,
+                        _meta_error_safe_message(meta_error),
                     )
                 else:  # Meta wasn't attempted (no CTWA or dataset_id)
                     logger.warning(
@@ -107,13 +174,16 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
                     status=200,
                 )
             else:  # Datalake failed
-                if ctwa_data and dataset_id:  # Both services failed
+                if ctwa_data and ctwa_data.ctwa_clid and dataset_id:  # Both services failed
                     logger.error(
-                        f"[FAILURE] Both services failed for event {event_type} on channel {channel_uuid}. "
-                        f"Meta error: {meta_error}, Datalake error: {datalake_error}"
+                        "[FAILURE] Both services failed for event %s on channel %s. Meta error: %s Datalake error: %s",
+                        event_type,
+                        channel_uuid,
+                        _meta_error_safe_message(meta_error),
+                        datalake_error,
                     )
                     error_type = "Meta and Datalake Error"
-                    error_msg = f"Meta: {meta_error}, Datalake: {datalake_error}"
+                    error_msg = f"Meta: {_meta_error_safe_message(meta_error)}, Datalake: {datalake_error}"
                 else:  # Only Datalake failed (Meta wasn't attempted)
                     logger.error(
                         f"[FAILURE] Datalake failed for event {event_type} on channel {channel_uuid}. Error: {datalake_error}"
@@ -147,46 +217,10 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
     def _get_ctwa_data(self, channel_uuid, contact_urn):
         """Get CTWA data for lookup using both channel_uuid and contact_urn"""
         try:
-            # If it's not a WhatsApp URN, just do a normal lookup
-            if not contact_urn.startswith("whatsapp:"):
-                return (
-                    CTWA.objects.filter(channel_uuid=channel_uuid, contact_urn=contact_urn)
-                    .order_by("-timestamp")
-                    .first()
-                )
-
-            # For WhatsApp URNs, try both with and without the extra 9 if it's a Brazilian number
-            # Split the URN into prefix and number
-            prefix, number = contact_urn.split(":", 1)
-
-            # Only handle the extra 9 for Brazilian numbers
-            if number.startswith("55"):
-                # Remove country code (55) and DDD (2 digits) to check remaining length
-                remaining_digits = number[4:]  # After 55 + DDD
-
-                # If we have more than 8 digits after DDD, it means we have the extra 9
-                if len(remaining_digits) > 8:  # Has the extra 9
-                    # Generate version without the extra 9
-                    other_number = number[:4] + remaining_digits[1:]  # Remove first digit after DDD (the 9)
-                    numbers = [number, other_number]
-                else:  # Doesn't have the extra 9
-                    # Generate version with the extra 9
-                    other_number = number[:4] + "9" + remaining_digits  # Add 9 after DDD
-                    numbers = [number, other_number]
-
-                # Create both URNs for lookup
-                urns = [f"{prefix}:{num}" for num in numbers]
-
-                # Try to find CTWA data for either URN
-                return (
-                    CTWA.objects.filter(channel_uuid=channel_uuid, contact_urn__in=urns).order_by("-timestamp").first()
-                )
-
-            # For non-BR numbers or if we can't handle the number format, just do a normal lookup
-            return (
-                CTWA.objects.filter(channel_uuid=channel_uuid, contact_urn=contact_urn).order_by("-timestamp").first()
+            return CTWA.objects.latest_for_urns(
+                channel_uuids=[channel_uuid],
+                contact_urns=whatsapp_urn_variants(contact_urn),
             )
-
         except Exception as e:
             logger.error(f"Error fetching CTWA data: {str(e)}")
             return None
@@ -206,16 +240,32 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
             logger.error(f"Error fetching channel dataset_id: {str(e)}")
             return None
 
+    def _purchase_custom_data(self, original_payload):
+        """Return Meta custom_data for a purchase, or None when value is absent or invalid.
+
+        Zero is a valid amount (check is not None, not truthiness). Currency omitted or empty
+        stays DEFAULT_PURCHASE_CURRENCY so Meta always receives the value/currency pair.
+        """
+        if not original_payload or "value" not in original_payload:
+            return None
+
+        value = original_payload.get("value")
+        if value is None:
+            return None
+
+        parsed_value = parse_purchase_value(value)
+        if parsed_value is None:
+            return None
+
+        currency = original_payload.get("currency") or DEFAULT_PURCHASE_CURRENCY
+        return {"value": parsed_value, "currency": currency}
+
     def _build_meta_payload(self, event_type, ctwa_data, original_payload):
         """Build payload for Meta Conversion API"""
         event_time = int(datetime.now().timestamp())
 
-        # Map event types for Meta
-        event_name_map = {"lead": "LeadSubmitted", "purchase": "Purchase"}
-
-        # Payload following the specified format for Meta
         meta_event = {
-            "event_name": event_name_map.get(event_type, "LeadSubmitted"),
+            "event_name": META_EVENT_NAME_MAP.get(event_type, "LeadSubmitted"),
             "event_time": event_time,
             "action_source": "business_messaging",
             "messaging_channel": "whatsapp",
@@ -225,18 +275,10 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
             },
         }
 
-        # Add value and currency only for purchase events
         if event_type == "purchase":
-            value = original_payload.get("value")
-            currency = original_payload.get("currency", "BRL")  # Default to BRL if not provided
-            if value:
-                try:
-                    # Convert value to float and keep it as float
-                    value = float(value)
-                    meta_event["value"] = value
-                    meta_event["currency"] = currency
-                except (ValueError, TypeError):
-                    logger.warning(f"Invalid value format in purchase event: {value}")
+            custom_data = self._purchase_custom_data(original_payload)
+            if custom_data is not None:
+                meta_event["custom_data"] = custom_data
 
         return {
             "data": [meta_event],
@@ -245,77 +287,160 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
 
     def _send_to_meta(self, payload, dataset_id):
         """Send event to Meta Conversion API"""
+        first_event = (payload.get("data") or [{}])[0]
+        log_extra_base = {
+            "event_name": first_event.get("event_name"),
+            "dataset_id": dataset_id,
+            "has_custom_data": "custom_data" in first_event,
+        }
+
+        # Use global configuration for access token
+        access_token = getattr(settings, "WHATSAPP_ADMIN_SYSTEM_USER_TOKEN", "")
+
+        if not access_token:
+            return False, "Meta access token not configured"
+
+        if not dataset_id:
+            return False, "Meta dataset ID not configured"
+
+        # Meta Conversion API URL as specified
+        url = f"{settings.WHATSAPP_API_URL}/{dataset_id}/events?access_token={access_token}"
+
+        headers = {"Content-Type": "application/json"}
+
         try:
-            # Use global configuration for access token
-            access_token = getattr(settings, "WHATSAPP_ADMIN_SYSTEM_USER_TOKEN", "")
-
-            if not access_token:
-                return False, "Meta access token not configured"
-
-            if not dataset_id:
-                return False, "Meta dataset ID not configured"
-
-            # Meta Conversion API URL as specified
-            url = f"{settings.WHATSAPP_API_URL}/{dataset_id}/events?access_token={access_token}"
-
-            # Headers
-            headers = {"Content-Type": "application/json"}
-
             response = requests.post(url, json=payload, headers=headers, timeout=30)
-
-            if response.status_code == 200:
-                return True, "Success"
-            else:
-                error_detail = response.json()
-                return False, str(error_detail)
-
-        except requests.RequestException as e:
-            return False, f"Network error sending to Meta: {str(e)}"
         except Exception as e:
-            return False, f"Error sending to Meta: {str(e)}"
+            log_extra = {**log_extra_base, "error_class": type(e).__name__, "http_status": None}
+            logger.warning(
+                "Meta CAPI event request failed event_name=%s dataset_id=%s error_class=%s has_custom_data=%s",
+                log_extra["event_name"],
+                log_extra["dataset_id"],
+                log_extra["error_class"],
+                log_extra["has_custom_data"],
+                extra=log_extra,
+            )
+            return False, f"Meta request failed ({type(e).__name__})"
+
+        log_extra = {
+            **log_extra_base,
+            "http_status": response.status_code,
+        }
+
+        if response.status_code == 200:
+            logger.info(
+                "Meta CAPI event accepted event_name=%s dataset_id=%s http_status=%s has_custom_data=%s",
+                log_extra["event_name"],
+                log_extra["dataset_id"],
+                log_extra["http_status"],
+                log_extra["has_custom_data"],
+                extra=log_extra,
+            )
+            return True, "Success"
+
+        logger.warning(
+            "Meta CAPI event rejected event_name=%s dataset_id=%s http_status=%s has_custom_data=%s",
+            log_extra["event_name"],
+            log_extra["dataset_id"],
+            log_extra["http_status"],
+            log_extra["has_custom_data"],
+            extra=log_extra,
+        )
+        try:
+            error_detail = response.json()
+        except ValueError:
+            return False, "Meta API rejected the event"
+        return False, str(error_detail)
+
+    def _get_channel_and_org(self, channel_uuid):
+        from temba.channels.models import Channel
+        from temba.orgs.models import Org
+
+        try:
+            channel = Channel.objects.filter(uuid=channel_uuid, is_active=True).only("org_id", "config").first()
+            if not channel:
+                return None, None, "Channel not found"
+
+        except Exception:
+            logger.exception("Channel lookup failed")
+            return None, None, "Channel not found"
+
+        try:
+            org = Org.objects.filter(id=channel.org_id).only("proj_uuid").first()
+            if not org or not org.proj_uuid:
+                return None, None, "Organization not found"
+        except Exception:
+            return None, None, "Organization not found"
+
+        return channel, org, None
+
+    def _resolve_waba_id(self, ctwa_data, channel):
+        if ctwa_data and ctwa_data.waba:
+            return ctwa_data.waba
+        if channel.config and channel.config.get("wa_waba_id"):
+            return channel.config["wa_waba_id"]
+        return None
 
     def _send_to_datalake(self, event_type, channel_uuid, contact_urn, ctwa_data, payload):
-        """Send event to Weni Datalake"""
+        """Send event to Weni Datalake (legacy table + best-effort CTWA table)."""
+        channel, org, lookup_error = self._get_channel_and_org(channel_uuid)
+        if lookup_error:
+            return False, lookup_error
+
+        legacy_success, legacy_error = self._send_legacy_datalake(
+            event_type=event_type,
+            channel_uuid=channel_uuid,
+            contact_urn=contact_urn,
+            ctwa_data=ctwa_data,
+            payload=payload,
+            channel=channel,
+            org=org,
+        )
+        if not legacy_success:
+            return legacy_success, legacy_error
+
+        ctwa_success, ctwa_error = self._send_ctwa_datalake(
+            event_type=event_type,
+            channel_uuid=channel_uuid,
+            contact_urn=contact_urn,
+            ctwa_data=ctwa_data,
+            payload=payload,
+            channel=channel,
+            org=org,
+        )
+        if not ctwa_success and ctwa_error:
+            logger.warning(
+                f"[PARTIAL] Legacy Datalake succeeded but CTWA table failed for event {event_type} "
+                f"on channel {channel_uuid}. CTWA error: {ctwa_error}"
+            )
+
+        return True, None
+
+    def _send_legacy_datalake(self, event_type, channel_uuid, contact_urn, ctwa_data, payload, channel, org):
+        """Send event to the legacy Weni Datalake table."""
         try:
-            # Get channel and org data
-            from temba.channels.models import Channel
-            from temba.orgs.models import Org
-
-            try:
-                channel = Channel.objects.filter(uuid=channel_uuid, is_active=True).only("org_id", "config").first()
-                if not channel:
-                    return False, "Channel not found"
-            except Exception:
-                return False, "Channel not found"
-
-            try:
-                org = Org.objects.filter(id=channel.org_id).only("proj_uuid").first()
-                if not org or not org.proj_uuid:
-                    return False, "Organization not found"
-            except Exception:
-                return False, "Organization not found"
-
-            # Start with all payload data in metadata
             metadata = payload.copy() if payload else {}
-
-            # Add required fields to metadata
             metadata["channel"] = str(channel_uuid)
 
-            # Add waba_id from channel config if available
             if channel.config and "wa_waba_id" in channel.config:
                 metadata["waba_id"] = channel.config["wa_waba_id"]
 
-            # Add CTWA ID only if available
             if ctwa_data:
-                metadata["ctwa_id"] = ctwa_data.ctwa_clid
+                if ctwa_data.ctwa_clid:
+                    metadata["ctwa_id"] = ctwa_data.ctwa_clid
+                if ctwa_data.referral_source:
+                    metadata["referral_source_id"] = ctwa_data.referral_source.source_id
+                    metadata["referral_source_type"] = ctwa_data.referral_source.source_type
+                if ctwa_data.message_id:
+                    metadata["message_id"] = ctwa_data.message_id
 
             data = {
                 "event_name": f"conversion_{event_type}",
                 "key": "capi",
-                "value": event_type,  # "lead" or "purchase"
+                "value": event_type,
                 "value_type": "string",
-                "date": datetime.now().timestamp(),
-                "project": str(org.proj_uuid),  # Using org proj_uuid as project identifier
+                "date": format_datalake_event_date(datetime.now()),
+                "project": str(org.proj_uuid),
                 "contact_urn": contact_urn,
                 "metadata": metadata,
             }
@@ -326,4 +451,83 @@ class ConversionEventView(JWTModuleAuthMixin, viewsets.ModelViewSet):
         except Exception as e:
             error_msg = f"Error sending to Datalake: {str(e)}"
             logger.error(error_msg)
+            return False, error_msg
+
+    def _can_send_ctwa_datalake(self, ctwa_data, channel, channel_uuid):
+        if not ctwa_data:
+            return False
+
+        waba_id = self._resolve_waba_id(ctwa_data, channel)
+        referral_source = ctwa_data.referral_source
+
+        required_fields = {
+            "ctwa_clid": ctwa_data.ctwa_clid,
+            "message_id": ctwa_data.message_id,
+            "campaign_source": referral_source.source_id if referral_source else None,
+            "waba_id": waba_id,
+            "channel": str(channel_uuid),
+        }
+        missing = [field for field, value in required_fields.items() if not value]
+        if missing:
+            logger.warning(f"Skipping CTWA Datalake event due to missing required fields: {', '.join(missing)}")
+            return False
+
+        return True
+
+    def _build_ctwa_datalake_payload(self, event_type, channel_uuid, contact_urn, ctwa_data, channel, org, payload):
+        ctwa_value = CTWA_DATALAKE_VALUE_MAP.get(event_type)
+        if not ctwa_value:
+            return None
+
+        waba_id = self._resolve_waba_id(ctwa_data, channel)
+        metadata = {
+            "external_msg_id": ctwa_data.message_id,
+            "ctwa_id": ctwa_data.ctwa_clid,
+            "campaign_source": ctwa_data.referral_source.source_id,
+            "waba_id": waba_id,
+            "channel": str(channel_uuid),
+        }
+
+        if event_type == "purchase" and payload:
+            value = payload.get("value")
+            if value is not None:
+                parsed = parse_purchase_value(value)
+                if parsed is not None:
+                    metadata["order_value"] = parsed
+                    metadata["currency"] = payload.get("currency") or DEFAULT_PURCHASE_CURRENCY
+
+        return {
+            "event_name": "ctwa",
+            "key": "capi",
+            "value": ctwa_value,
+            "contact_urn": contact_urn,
+            "project": str(org.proj_uuid),
+            "date": format_datalake_event_date(ctwa_data.timestamp),
+            "metadata": metadata,
+        }
+
+    def _send_ctwa_datalake(self, event_type, channel_uuid, contact_urn, ctwa_data, payload, channel, org):
+        """Send event to the CTWA Weni Datalake table when required fields are available."""
+        if not self._can_send_ctwa_datalake(ctwa_data, channel, channel_uuid):
+            return True, None
+
+        try:
+            data = self._build_ctwa_datalake_payload(
+                event_type=event_type,
+                channel_uuid=channel_uuid,
+                contact_urn=contact_urn,
+                ctwa_data=ctwa_data,
+                channel=channel,
+                org=org,
+                payload=payload,
+            )
+            if not data:
+                return True, None
+
+            send_event_data(EventPath, data)
+            return True, None
+
+        except Exception as e:
+            error_msg = f"Error sending to CTWA Datalake: {str(e)}"
+            logger.exception(error_msg)
             return False, error_msg

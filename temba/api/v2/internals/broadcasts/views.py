@@ -1,6 +1,9 @@
+import logging
+
 from rest_framework import status
-from rest_framework.exceptions import AuthenticationFailed, NotAuthenticated, ParseError
+from rest_framework.exceptions import ParseError
 from rest_framework.mixins import CreateModelMixin
+from rest_framework.parsers import FormParser, JSONParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -9,23 +12,48 @@ from weni.internal.authenticators import InternalOIDCAuthentication
 from weni.internal.permissions import CanCommunicateInternally
 from weni.internal.views import InternalGenericViewSet
 
-from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.db import transaction
+from django.utils.decorators import method_decorator
 
+from temba.api.auth.fixed_token import require_fixed_query_token
 from temba.api.auth.jwt import OptionalJWTAuthentication
+from temba.api.v2.broadcast_media import (
+    MEDIA_STORAGE_UNAVAILABLE_MESSAGE,
+    BroadcastMultiPartParser,
+    MediaStorageUnavailable,
+    payload_with_media,
+    prepare_broadcast_request,
+)
+from temba.api.v2.internals.broadcasts.context import ProjectMismatch, resolve_org_and_user_internal_whatsapp
 from temba.api.v2.internals.views import APIViewMixin
 from temba.api.v2.permissions import HasValidJWT, IsUserInOrg
-from temba.api.v2.serializers import WhatsappBroadcastReadSerializer, WhatsappBroadcastWriteSerializer
+from temba.api.v2.serializers import (
+    WhatsappBroadcastReadSerializer,
+    WhatsappBroadcastWithMediaWriteSerializer,
+    WhatsappBroadcastWriteSerializer,
+)
 from temba.api.v2.views_base import DefaultLimitOffsetPagination
 from temba.contacts.models import ContactGroup
 from temba.msgs.models import Broadcast, BroadcastStatistics
 from temba.msgs.services import count_duplicate_contacts_across_groups, count_unique_contacts_in_groups
-from temba.orgs.models import Org
 
+from .idempotency import (
+    LOOKUP_CONFLICT,
+    LOOKUP_HIT,
+    LOOKUP_INFLIGHT,
+    compute_body_hash,
+    compute_media_body_hash,
+    extract_idempotency_key,
+    idempotency_lookup,
+    idempotency_release,
+    idempotency_store_success,
+)
 from .serializers import BroadcastSerializer, BroadcastWithStatisticsSerializer, UserAndProjectSerializer
 from .services import upload_broadcast_media
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 class BroadcastsViewSet(CreateModelMixin, InternalGenericViewSet):
@@ -45,60 +73,116 @@ class BroadcastsViewSet(CreateModelMixin, InternalGenericViewSet):
         return super().get_serializer(*args, **kwargs, context=context)
 
     def create(self, request, *args, **kwargs):
-        params = request.query_params
-        token = params.get("token")
-
-        if token is None:
-            raise NotAuthenticated()
-
-        if token != settings.ROUTER_FIXED_ACCESS_TOKEN:
-            raise AuthenticationFailed()
-
+        require_fixed_query_token(request, "ROUTER_FIXED_ACCESS_TOKEN")
         return super().create(request, *args, **kwargs)
 
 
+@method_decorator(transaction.non_atomic_requests, name="dispatch")
 class InternalWhatsappBroadcastsEndpoint(APIViewMixin, APIView):
     # Try JWT first; if not applicable, fall back to OIDC
     authentication_classes = [OptionalJWTAuthentication, InternalOIDCAuthentication]
     permission_classes = [(IsAuthenticated & (CanCommunicateInternally | IsUserInOrg)) | HasValidJWT]
 
-    def post(self, request, *args, **kwargs):
-        project_uuid = request.data.get("project") or getattr(request, "project_uuid", None)
+    # the defaults of REST framework, with a multipart parser that rejects oversize requests with a 400
+    parser_classes = (JSONParser, FormParser, BroadcastMultiPartParser)
 
-        if not project_uuid:
-            return Response({"error": "Project not provided"}, status=401)
+    def check_permissions_for_payload_project(self, request, data):
+        """
+        IsUserInOrg checks that the user is of the project that is in the body of the request, but a multipart body
+        has the project inside its payload, which it can't see. So when the request has not been given a project yet,
+        the one in the payload is given to it and the permissions of the endpoint are checked again. They then decide as
+        they do for the same request as JSON: the same classes, the same project, nothing new.
+        """
+        payload_project = data.get("project") or data.get("project_uuid")
+        if payload_project and not getattr(request, "project_uuid", None):
+            request.project_uuid = str(payload_project)
+            self.check_permissions(request)
+
+    def post(self, request, *args, **kwargs):
+        # a multipart request is read and validated here, before any key is claimed. The files are only stored by the
+        # serializer, once the payload is valid.
+        prepared = prepare_broadcast_request(request)
+        is_multipart = prepared.is_multipart
+
+        data = dict(prepared.payload)
+        if is_multipart:
+            self.check_permissions_for_payload_project(request, data)
+
+        project_uuid = getattr(request, "project_uuid", None) or data.get("project")
+
+        idem_key = extract_idempotency_key(request)
+        if idem_key:
+            body_hash = (
+                compute_media_body_hash(prepared.payload, prepared.file_sha256s)
+                if is_multipart
+                else compute_body_hash(request)
+            )
+        else:
+            body_hash = None
+
+        if idem_key and project_uuid:
+            lookup_state, cached = idempotency_lookup(project_uuid, idem_key, body_hash)
+            if lookup_state == LOOKUP_HIT:
+                return Response(cached["body"], status=cached["status"])
+            if lookup_state == LOOKUP_CONFLICT:
+                return Response(
+                    {"error": "Idempotency-Key reused with different body"},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if lookup_state == LOOKUP_INFLIGHT:
+                return Response(
+                    {"error": "Request with this Idempotency-Key is already being processed"},
+                    status=status.HTTP_409_CONFLICT,
+                )
 
         try:
-            org = Org.objects.get(proj_uuid=project_uuid)
-            # When authenticated via JWT, prefer email from token; otherwise use request.user
-            if getattr(request, "jwt_payload", None):
-                email = (
-                    request.jwt_payload.get("email")
-                    or request.jwt_payload.get("user_email")
-                    or request.data.get("user_email")
+            try:
+                org, user = resolve_org_and_user_internal_whatsapp(drf_request=request, data=data)
+            except ProjectMismatch as e:
+                if idem_key and project_uuid:
+                    idempotency_release(project_uuid, idem_key)
+                return Response({"error": str(e)}, status=403)
+            except ValueError as e:
+                msg = str(e)
+                if idem_key and project_uuid:
+                    idempotency_release(project_uuid, idem_key)
+                if msg == "Project not found":
+                    return Response({"error": msg}, status=404)
+                if msg != "Project not provided":
+                    logger.warning("Unexpected ValueError in whatsapp broadcast: %s", msg)
+                return Response({"error": msg}, status=401)
+
+            context = {"request": request, "org": org, "user": user}
+            if is_multipart:
+                serializer = WhatsappBroadcastWithMediaWriteSerializer(
+                    data=payload_with_media(prepared, org), context={**context, "inline_media": prepared.media}
                 )
             else:
-                email = getattr(request.user, "email", None)
+                serializer = WhatsappBroadcastWriteSerializer(data=request.data, context=context)
 
-            if not email:
-                return Response({"error": "User email not provided"}, status=401)
+            if serializer.is_valid():
+                broadcast = serializer.save()
+                response_serializer = WhatsappBroadcastReadSerializer(
+                    instance=broadcast, context={"request": request, "org": org, "user": user}
+                )
+                if idem_key and project_uuid:
+                    idempotency_store_success(
+                        project_uuid, idem_key, body_hash, status.HTTP_201_CREATED, response_serializer.data
+                    )
+                return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
-            user, _ = User.objects.get_or_create(email=email)
-        except Org.DoesNotExist:
-            return Response({"error": "Project not found"}, status=404)
-
-        serializer = WhatsappBroadcastWriteSerializer(
-            data=request.data, context={"request": request, "org": org, "user": user}
-        )
-
-        if serializer.is_valid():
-            broadcast = serializer.save()
-            response_serializer = WhatsappBroadcastReadSerializer(
-                instance=broadcast, context={"request": request, "org": org, "user": user}
-            )
-            return Response(response_serializer.data, status=status.HTTP_201_CREATED)
-
-        return Response(serializer.errors, status=400)
+            if idem_key and project_uuid:
+                idempotency_release(project_uuid, idem_key)
+            return Response(serializer.errors, status=400)
+        except MediaStorageUnavailable:
+            # the media storage is down, not the request that is wrong, so the caller can retry with the same key
+            if idem_key and project_uuid:
+                idempotency_release(project_uuid, idem_key)
+            return Response({"error": MEDIA_STORAGE_UNAVAILABLE_MESSAGE}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except Exception:
+            if idem_key and project_uuid:
+                idempotency_release(project_uuid, idem_key)
+            raise
 
 
 class InternalBroadcastStatisticsEndpoint(APIViewMixin, APIView):
@@ -218,24 +302,24 @@ class InternalBroadcastsUploadMediaEndpoint(APIViewMixin, APIView):
     permission_classes = [IsAuthenticated & (CanCommunicateInternally | IsUserInOrg)]
 
     def post(self, request: Request):
-        project_uuid = request.data.get("project_uuid") or request.data.get("project")
+        org = getattr(request, "org", None)
+        if org is None:
+            org = self.get_org_from_request(
+                request,
+                missing_status=400,
+                missing_error="project_uuid is required",
+                not_found_error="Project not found",
+            )
+            if isinstance(org, Response):
+                return org
 
-        if not project_uuid:
-            return Response({"error": "project_uuid is required"}, status=400)
-
-        try:
-            org = Org.objects.get(proj_uuid=project_uuid)
-        except Org.DoesNotExist:
-            return Response({"error": "Project not found"}, status=404)
-
-        result = {}
-        result["last_30_days_stats"] = BroadcastStatistics.last_30_days_stats(org)
-        result["success_rate_30_days"] = BroadcastStatistics.success_rate_30_days(org)
+        body_project = request.data.get("project_uuid") or request.data.get("project")
+        if body_project and str(body_project) != str(org.proj_uuid):
+            return Response({"error": "Project mismatch"}, status=403)
 
         upload = request.FILES.get("file") or request.data.get("file")
         if not upload:
             raise ParseError(detail="file is required")
 
         result = upload_broadcast_media(org, upload)
-
         return Response(result)

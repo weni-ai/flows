@@ -1,26 +1,36 @@
 import itertools
+import os
+from datetime import timedelta
 from enum import Enum
+from types import SimpleNamespace
 
 from rest_framework import generics, status, views
 from rest_framework.pagination import CursorPagination
-from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.reverse import reverse
 from smartmin.views import SmartFormView, SmartTemplateView
+from weni_commons.kong import api_gateway_expose
+from weni_datalake_sdk.clients.redshift.events import get_events as dl_get_events
 
 from django import forms
 from django.contrib.auth import authenticate, login
 from django.contrib.auth.models import User
-from django.db import connection
+from django.db import connection, transaction
 from django.db.models import Count, Prefetch, Q
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.decorators import method_decorator
 from django.utils.translation import ugettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 
 from temba.api.models import APIToken, Resthook, ResthookSubscriber, WebHookEvent
+from temba.api.v2.broadcast_media import BroadcastMultiPartParser, payload_with_media, prepare_broadcast_request
+from temba.api.v2.broadcasts_statistics.views import BroadcastsStatisticsEndpoint
 from temba.api.v2.elasticsearch.views import ContactsElasticSearchEndpoint
+from temba.api.v2.pagination import FlowsPagination
 from temba.api.v2.views_base import (
     BaseAPIView,
     BulkWriteAPIMixin,
@@ -38,6 +48,7 @@ from temba.api.v2.views_base import (
 from temba.archives.models import Archive
 from temba.campaigns.models import Campaign, CampaignEvent
 from temba.channels.models import Channel, ChannelEvent
+from temba.channels.usecases.message_error_logs import load_error_logs_by_message_id
 from temba.classifiers.models import Classifier
 from temba.contacts.models import URN, Contact, ContactField, ContactGroup, ContactGroupCount, ContactURN
 from temba.externals.models import ExternalService
@@ -105,6 +116,7 @@ from .serializers import (
     UserReadSerializer,
     WebHookEventReadSerializer,
     WhatsappBroadcastReadSerializer,
+    WhatsappBroadcastWithMediaWriteSerializer,
     WhatsappBroadcastWriteSerializer,
     WhatsappFlowReadSerializer,
     WorkspaceReadSerializer,
@@ -234,6 +246,7 @@ class RootView(views.APIView):
                 "boundaries": reverse("api.v2.boundaries", request=request),
                 "broadcasts": reverse("api.v2.broadcasts", request=request),
                 "whastapp_broadcasts": reverse("api.v2.whatsapp_broadcasts", request=request),
+                "broadcasts_statistics": reverse("api.v2.broadcasts_statistics", request=request),
                 "campaigns": reverse("api.v2.campaigns", request=request),
                 "campaign_events": reverse("api.v2.campaign_events", request=request),
                 "channels": reverse("api.v2.channels", request=request),
@@ -285,6 +298,7 @@ class ExplorerView(SmartTemplateView):
             BroadcastsEndpoint.get_write_explorer(),
             WhatsappBroadcastsEndpoint.get_read_explorer(),
             WhatsappBroadcastsEndpoint.get_write_explorer(),
+            BroadcastsStatisticsEndpoint.get_read_explorer(),
             CampaignsEndpoint.get_read_explorer(),
             CampaignsEndpoint.get_write_explorer(),
             CampaignEventsEndpoint.get_read_explorer(),
@@ -539,7 +553,7 @@ class BoundariesEndpoint(ListAPIMixin, BaseAPIView):
     pagination_class = Pagination
 
     def derive_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
         if not org.country:
             return AdminBoundary.objects.none()
 
@@ -607,9 +621,9 @@ class BroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
 
     A `POST` allows you to create and send new broadcasts, with the following JSON data:
 
-      * **text** - the text of the message to send (string, limited to 640 characters)
-      * **urns** - the URNs of contacts to send to (array of up to 100 strings, optional)
-      * **contacts** - the UUIDs of contacts to send to (array of up to 100 strings, optional)
+      * **text** - the text of the message to send (string, limited to 1500 characters)
+      * **urns** - the URNs of contacts to send to (array of up to 1000 strings, optional)
+      * **contacts** - the UUIDs of contacts to send to (array of up to 1000 strings, optional)
       * **groups** - the UUIDs of contact groups to send to (array of up to 100 strings, optional)
 
     Example:
@@ -641,7 +655,7 @@ class BroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     throttle_scope = "v2.broadcasts"
 
     def filter_queryset(self, queryset):
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         queryset = queryset.filter(broadcast_type=Broadcast.BROADCAST_TYPE_DEFAULT)
 
@@ -700,6 +714,8 @@ class BroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
         }
 
 
+@method_decorator(transaction.non_atomic_requests, name="dispatch")
+@api_gateway_expose(alias="api/v1/broadcasts", methods=["GET", "POST"])
 class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to send new whatsapp message broadcasts and list existing broadcasts in your account.
@@ -733,10 +749,14 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                     "groups": [],
                     "created_on": "2013-03-02T17:28:12.123456Z".
                     "metadata": {
-                        "text": "Essa é uma mensagem de teste para @contact.name",
+                        "text": "This is a test message for @contact.name",
+                        "custom_data": {
+                            "order_id": "1234567890-01",
+                            "coupon": {"code": "BLACKFRIDAY10"}
+                        },
                         "header": {
                             "type": "text",
-                            "text": "Oi @contact.name"
+                            "text": "Hello @contact.name"
                         }
                     },
                 },
@@ -746,10 +766,11 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
 
     A `POST` allows you to create and send new broadcasts, with the following JSON data:
 
-      * **urns** - the URNs of contacts to send to (array of up to 100 strings, optional)
-      * **contacts** - the UUIDs of contacts to send to (array of up to 100 strings, optional)
+      * **urns** - the URNs of contacts to send to (array of up to 1000 strings, optional)
+      * **contacts** - the UUIDs of contacts to send to (array of up to 1000 strings, optional)
       * **groups** - the UUIDs of contact groups to send to (array of up to 100 strings, optional)
-      * **msg** - the template, text and attachments that will be send to contacts
+      * **trigger_flow_uuid** - the UUID of the messaging or voice flow to start when a recipient replies (string, optional)
+      * **msg** - the template, text, attachments and optional custom_data that will be send to contacts
 
 
     Example:
@@ -760,8 +781,13 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
         {
             "urns": ["tel:+250788123123", "tel:+250788123124"],
             "contacts": ["09d23a05-47fe-11e4-bfe9-b8f6b119e9ab"],
+            "trigger_flow_uuid": "f14e4ff0-724d-43fe-a953-1d16aefd1c00",
             "msg": {
                 "text": "This is a test message for @contact.name",
+                "custom_data": {
+                    "order_id": "1234567890-01",
+                    "coupon": {"code": "BLACKFRIDAY10"}
+                },
                 "template":{
                     "uuid":"c3e129a2-5802-4248-a5f0-620566ef4345",
                     "variables": ["@contact.name"],
@@ -785,7 +811,7 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                         ]
                     }
                 ],
-                "interaction_type": "flow_msg | cta_url | location | order_details",
+                "interaction_type": "flow_msg | cta_url | location | order_details | carousel | request_contact_info",
                 "flow_message": {
                     "flow_id": "1234567890",
                     "flow_data": {
@@ -814,6 +840,25 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                     "url": "https://weni.ai",
                     "display_text": "Go to Weni"
                 },
+                "carousel": [
+                    {
+                        "body": "Card body text",
+                        "buttons": [
+                            {
+                                "sub_type": "quick_reply",
+                                "parameters": {"id": "item-1", "title": "Option 1"}
+                            },
+                            {
+                                "sub_type": "url",
+                                "parameters": {"display_text": "Visit", "url": "https://example.com"}
+                            }
+                        ]
+                    }
+                ],
+                "direct_send": True,
+                "ttl_seconds": 3600,
+                "ig_comment_id": "30065218",
+                "ig_response_type": "comment | dm_comment",
                 "order_details": {
                     "reference_id": "unique-reference-id-123",
                     "payment_settings": {
@@ -869,6 +914,29 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                             "value": 500
                         }
                     }
+                },
+                "catalog_message": {
+                    "carousel": true,
+                    "products": [
+                        {
+                            "product": "Example Product Name",
+                            "product_retailer_ids": [
+                                "01#store01",
+                                "02#store02"
+                            ],
+                            "product_retailer_info": [
+                                {
+                                    "name": "Product Variant A",
+                                    "price": "29.90",
+                                    "retailer_id": "1001#store01",
+                                    "seller_id": "1",
+                                    "description": "Description for variant A",
+                                    "image": "https://example.com/product-a.jpg",
+                                    "product_url": "https://example.com/product-a"
+                                }
+                            ]
+                        }
+                    ]
                 }
             }
         }
@@ -906,7 +974,7 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                         ]
                     }
                 ],
-                "interaction_type": "flow_msg | cta_url | location | order_details",
+                "interaction_type": "flow_msg | cta_url | location | order_details | carousel | request_contact_info",
                 "flow_message": {
                     "flow_id": "1234567890",
                     "flow_data": {
@@ -935,6 +1003,25 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                     "url": "https://weni.ai",
                     "display_text": "Go to Weni"
                 },
+                "carousel": [
+                    {
+                        "body": "Card body text",
+                        "buttons": [
+                            {
+                                "sub_type": "quick_reply",
+                                "parameters": {"id": "item-1", "title": "Option 1"}
+                            },
+                            {
+                                "sub_type": "url",
+                                "parameters": {"display_text": "Visit", "url": "https://example.com"}
+                            }
+                        ]
+                    }
+                ],
+                "direct_send": True,
+                "ttl_seconds": 3600,
+                "ig_comment_id": "30065218",
+                "ig_response_type": "comment | dm_comment",
                 "order_details": {
                     "reference_id": "unique-reference-id-123",
                     "payment_settings": {
@@ -990,20 +1077,107 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                             "value": 500
                         }
                     }
+                },
+                "catalog_message": {
+                    "carousel": true,
+                    "products": [
+                        {
+                            "product": "Example Product Name",
+                            "product_retailer_ids": [
+                                "01#store01",
+                                "02#store02"
+                            ],
+                            "product_retailer_info": [
+                                {
+                                    "name": "Product Variant A",
+                                    "price": "29.90",
+                                    "retailer_id": "1001#store01",
+                                    "seller_id": "1",
+                                    "description": "Description for variant A",
+                                    "image": "https://example.com/product-a.jpg",
+                                    "product_url": "https://example.com/product-a"
+                                }
+                            ]
+                        }
+                    ]
                 }
             }
         }
+
+    ## Sending media files
+
+    Instead of a link to a file, the file itself can be sent with the request, as `multipart/form-data` instead of JSON.
+    A request with `Content-Type: application/json` works exactly as described above. The multipart request has two
+    kinds of fields:
+
+      * **payload** - a text field with the JSON body described above, with the same fields and rules (exactly one)
+      * **files** - the files to send, one field for each, with at most 10 files (optional)
+
+    Each file is added to `msg.attachments` after the entries that `payload` already has there, and in the order the
+    `files` fields were sent. The order matters: the header of a template uses `attachments[0]` and the card N of a
+    carousel uses `attachments[N]`. The same file sent more than once in a request gets the same attachment each time.
+    The broadcast stores each attachment as `<type>:<url>`, with an unsigned URL of the file, which is signed when it
+    is sent.
+
+    The type of each file is detected from the bytes of the file. The name of the file and the content type that
+    were sent with it are not used, and a file of a type that is not allowed is rejected. These are the types that
+    are allowed, and the size that each file can have at most. All the files of a request together can have at most
+    100 MiB.
+
+      * **Images** - `image/jpeg`, `image/png`: 5 MiB
+      * **Stickers** - `image/webp`: 500 KiB
+      * **Video** - `video/mp4`, `video/3gpp`: 16 MiB
+      * **Audio** - `audio/aac`, `audio/amr`, `audio/mpeg`, `audio/mp4`, `audio/ogg`: 16 MiB
+      * **Documents** - `text/plain`, `application/pdf`, `application/msword` (.doc), `application/vnd.ms-excel` (.xls),
+        `application/vnd.ms-powerpoint` (.ppt) and the Office Open XML files (.docx, .xlsx, .pptx): 100 MiB
+
+    Example:
+
+        curl -X POST "https://<host>/api/v2/whatsapp_broadcasts.json" -H "Authorization: Token <api key>" -F 'payload={"urns": ["whatsapp:5561912345678"], "msg": {"text": "Black Friday", "attachments": ["image/png:https://example.com/a.png"]}}' -F 'files=@promo.jpg' -F 'files=@offer.pdf'
+
+    The broadcast above has `msg.attachments` with the PNG link, then `promo.jpg`, then `offer.pdf`.
+
+    The response is `201` with the broadcast, as for JSON, and:
+
+      * **400** - the request is not valid, and nothing was stored or sent. The errors are under **payload** (a message,
+        or the errors of the fields of the payload) or **files**, where each file is identified by its position in
+        `files`, starting at 0, and never by its name: `{"files": {"1": ["Unsupported file type: image/gif."]}}`.
+      * **503** - the storage of the files is not available at the moment, and no broadcast was created. The request can
+        be sent again: `{"detail": "Media storage temporarily unavailable"}`.
     """
 
     permission = "msgs.broadcast_api"
     model = Broadcast
     serializer_class = WhatsappBroadcastReadSerializer
     write_serializer_class = WhatsappBroadcastWriteSerializer
+    # Mailroom must see the managed group committed before contact_modify (ATOMIC_REQUESTS would hide it).
+    write_with_transaction = False
     pagination_class = CreatedOnCursorPagination
     throttle_scope = "v2.broadcasts"
 
+    # the defaults of REST framework, with a multipart parser that rejects oversize requests with a 400
+    parser_classes = (JSONParser, FormParser, BroadcastMultiPartParser)
+
+    def get_write_serializer_class(self, instance, data, context):
+        """
+        JSON requests are handled exactly as always. A multipart request, with or without files, has its payload and
+        files read and validated here, and is handled by the serializer that also stores the files.
+        """
+        prepared = prepare_broadcast_request(self.request)
+        if not prepared.is_multipart:
+            return super().get_write_serializer_class(instance, data, context)
+
+        org = context["org"]
+        if not org:
+            raise InvalidQueryError("Organization not found")
+
+        context["inline_media"] = prepared.media
+        return WhatsappBroadcastWithMediaWriteSerializer(
+            instance=instance, data=payload_with_media(prepared, org), context=context
+        )
+
     def filter_queryset(self, queryset):
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         queryset = queryset.filter(broadcast_type=Broadcast.BROADCAST_TYPE_WHATSAPP)
 
@@ -1062,10 +1236,23 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                 {"name": "contacts", "required": False, "help": "The UUIDs of contacts you want to send to"},
                 {"name": "groups", "required": False, "help": "The UUIDs of contact groups you want to send to"},
                 {
+                    "name": "trigger_flow_uuid",
+                    "required": False,
+                    "help": "The UUID of the messaging or voice flow to start when a recipient replies",
+                },
+                {
                     "name": "msg",
                     "required": True,
-                    "help": "The template, text and attachments that will be sent to contact",
+                    "help": "The template, text, attachments and optional custom_data that will be sent to contact",
                     "fields": [
+                        {
+                            "name": "custom_data",
+                            "required": False,
+                            "help": (
+                                "Optional JSON object sent with the message. Max 16384 compact UTF-8 bytes and 32 "
+                                "nesting levels. Keys must not start with '$' or contain '.'. {} is treated as omitted."
+                            ),
+                        },
                         {
                             "name": "template",
                             "required": False,
@@ -1091,9 +1278,21 @@ class WhatsappBroadcastsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                         {
                             "name": "attachments",
                             "required": False,
-                            "help": 'The attachments to be sent. Ex: ["image/png:https://example.com/image.png"]',
+                            "help": (
+                                'The attachments to be sent. Ex: ["image/png:https://example.com/image.png"]. '
+                                "Files sent in files (multipart requests only) are added after these, in the order "
+                                "they were sent."
+                            ),
                         },
                     ],
+                },
+                {
+                    "name": "files",
+                    "required": False,
+                    "help": (
+                        "Multipart requests only, the explorer sends JSON: up to 10 files sent as multipart/form-data, "
+                        "with the rest of the fields above as a JSON object in a payload field. See Sending media files."
+                    ),
                 },
             ],
         }
@@ -1340,12 +1539,12 @@ class CampaignEventsEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, BaseAP
     pagination_class = CreatedOnCursorPagination
 
     def derive_queryset(self):
-        return self.model.objects.filter(campaign__org=self.request.user.get_org(), is_active=True)
+        return self.model.objects.filter(campaign__org=self.get_org(), is_active=True)
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
         queryset = queryset.filter(is_active=True)
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         # filter by UUID (optional)
         uuid = params.get("uuid")
@@ -1573,7 +1772,7 @@ class ChannelEventsEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         # filter by id (optional)
         call_id = self.get_int_param("id")
@@ -1750,7 +1949,7 @@ class ClassifiersEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         queryset = queryset.filter(org=org, is_active=True)
 
@@ -1788,6 +1987,7 @@ class ClassifiersEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
+@api_gateway_expose(alias="api/v1/contacts", methods=["GET", "POST", "DELETE"])
 class ContactsEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list, create, update and delete contacts in your account.
@@ -1929,7 +2129,7 @@ class ContactsEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, BaseAPIView)
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         deleted_only = str_to_bool(params.get("deleted"))
         queryset = queryset.filter(is_active=(not deleted_only))
@@ -1987,7 +2187,7 @@ class ContactsEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, BaseAPIView)
         So that we only fetch active contact fields once for all contacts
         """
         context = super().get_serializer_context()
-        context["contact_fields"] = ContactField.user_fields.active_for_org(org=self.request.user.get_org())
+        context["contact_fields"] = ContactField.user_fields.active_for_org(org=self.get_org())
         return context
 
     def get_object(self):
@@ -1995,7 +2195,7 @@ class ContactsEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, BaseAPIView)
 
         # don't blow up if posted a URN that doesn't exist - we'll let the serializer create a new contact
         if self.request.method == "POST" and "urns__identity" in self.lookup_values:
-            org = self.request.user.get_org()
+            org = self.get_org()
             urn = self.lookup_values.get("urns__identity")
 
             contact = queryset.first()
@@ -2152,7 +2352,7 @@ class ContactsLeanEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         deleted_only = str_to_bool(params.get("deleted"))
         queryset = queryset.filter(is_active=(not deleted_only))
@@ -2355,11 +2555,11 @@ class ContactsTemplatesEndpoint(ListAPIMixin, BaseAPIView):
     pagination_class = ContactsTemplateCursorPagination
 
     def get_queryset(self):
-        return self.model.objects.filter(org=self.request.user.get_org(), is_active=True)
+        return self.model.objects.filter(org=self.get_org(), is_active=True)
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         contact = params.get("contact")
         if contact:
@@ -2476,11 +2676,11 @@ class ContactsTemplatesEndpointNew(ListAPIMixin, BaseAPIView):
     pagination_class = ContactsTemplateCursorPagination
 
     def get_queryset(self):
-        return self.model.objects.filter(org=self.request.user.get_org(), is_active=True)
+        return self.model.objects.filter(org=self.get_org(), is_active=True)
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         contact = params.get("contact")
         if contact:
@@ -2556,9 +2756,15 @@ class FilterTemplatesEndpoint(ListAPIMixin, BaseAPIView):
      * **modified_on** - when this contact was last modified (datetime).
      * **last_seen_on** - when this contact last communicated with us (datetime).
 
+    **Filters:**
+
+     * **template** (required) - filter by the template **name** (string). UUID is not supported. ex: `template=template_test`
+     * **before** (optional) - only return contacts whose last message was sent before this date. ex: `before=2024-01-01`
+     * **after** (optional) - only return contacts whose last message was sent after this date. ex: `after=2023-01-01`
+
     Example:
 
-        GET /api/v2/filter_templates.json
+        GET /api/v2/filter_templates.json?template=template_test
 
     Response containing the contacts for your organization:
 
@@ -2594,7 +2800,7 @@ class FilterTemplatesEndpoint(ListAPIMixin, BaseAPIView):
 
     def get(self, request, *args, **kwargs):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         serializer = FilterTemplateSerializer(data=params)
         serializer.is_valid(raise_exception=True)
@@ -2705,18 +2911,18 @@ class FilterTemplatesEndpoint(ListAPIMixin, BaseAPIView):
             "params": [
                 {
                     "name": "template",
-                    "required": False,
-                    "help": "Only return contacts for this template, ex: template=template_test",
+                    "required": True,
+                    "help": "The template name to filter by. Must be the template name, not UUID. ex: template=template_test",
                 },
                 {
                     "name": "before",
                     "required": False,
-                    "help": "Only return contacts for this template before the date, ex: before=2024-01-01",
+                    "help": "Only return contacts whose last message was sent before this date. ex: before=2024-01-01",
                 },
                 {
                     "name": "after",
                     "required": False,
-                    "help": "Only return contacts for this template after the data, ex: after=2023-01-01",
+                    "help": "Only return contacts whose last message was sent after this date. ex: after=2023-01-01",
                 },
             ],
         }
@@ -2877,7 +3083,7 @@ class DefinitionsEndpoint(BaseAPIView):
         all = 2
 
     def get(self, request, *args, **kwargs):
-        org = request.user.get_org()
+        org = self.get_org()
         params = request.query_params
 
         if "flow_uuid" in params or "campaign_uuid" in params:  # deprecated
@@ -2943,6 +3149,7 @@ class DefinitionsEndpoint(BaseAPIView):
         }
 
 
+@api_gateway_expose(alias="api/v1/contact-fields", methods=["GET", "POST"])
 class FieldsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list custom contact fields in your account.
@@ -3026,7 +3233,7 @@ class FieldsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     lookup_params = {"key": "key"}
 
     def derive_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
         return self.model.user_fields.filter(org=org, is_active=True)
 
     def filter_queryset(self, queryset):
@@ -3066,16 +3273,17 @@ class FieldsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
         }
 
 
+@api_gateway_expose(alias="api/v1/automation-flows", methods=["GET"])
 class FlowsEndpoint(ListAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list flows in your account.
 
     ## Listing Flows
 
-    A **GET** returns the list of flows for your organization, in the order of last created.
+    A **GET** returns the list of flows for your organization, in the order of last created by default.
 
      * **uuid** - the UUID of the flow (string), filterable as `uuid`
-     * **name** - the name of the flow (string)
+     * **name** - the name of the flow (string), orderable as `order_by=name` or `order_by=-name`
      * **type** - the type of the flow (one of "message", "voice", "survey"), filterable as `type`
      * **archived** - whether this flow is archived (boolean), filterable as `archived`
      * **labels** - the labels for this flow (array of objects), filterable as `labels`
@@ -3083,12 +3291,20 @@ class FlowsEndpoint(ListAPIMixin, BaseAPIView):
      * **runs** - the counts of completed, interrupted and expired runs (object)
      * **results** - the results that this flow may create (array)
      * **parent_refs** - the keys of the parent flow results referenced in this flow (array)
-     * **created_on** - when this flow was created (datetime)
+     * **created_on** - when this flow was created (datetime), orderable as `order_by=created_on` or
+       `order_by=-created_on` (default)
      * **modified_on** - when this flow was last modified (datetime), filterable as `before` and `after`.
+
+    Results are paginated with a cursor by default, and `limit` sets the page size (max 250). Providing `offset`
+    switches to limit/offset pagination, and the response then also includes the total `count`.
 
     Example:
 
         GET /api/v2/flows.json
+
+    Example ordered by name with limit/offset pagination:
+
+        GET /api/v2/flows.json?order_by=name&limit=50&offset=100
 
     Response containing the flows for your organization:
 
@@ -3129,9 +3345,30 @@ class FlowsEndpoint(ListAPIMixin, BaseAPIView):
     permission = "flows.flow_api"
     model = Flow
     serializer_class = FlowReadSerializer
-    pagination_class = CreatedOnCursorPagination
+    pagination_class = FlowsPagination
 
     FLOW_TYPES = {v: k for k, v in FlowReadSerializer.FLOW_TYPES.items()}
+
+    DEFAULT_ORDER_BY = "-created_on"
+    ORDERINGS = {
+        "name": ("name", "id"),
+        "-name": ("-name", "-id"),
+        "created_on": ("created_on", "id"),
+        "-created_on": ("-created_on", "-id"),
+    }
+
+    def check_query(self, params):
+        super().check_query(params)
+
+        order_by = params.get("order_by")
+        if order_by and order_by not in self.ORDERINGS:
+            raise InvalidQueryError(
+                "Invalid value for order_by, must be one of: %s" % ", ".join(self.ORDERINGS.keys())
+            )
+
+    def get_ordering(self):
+        order_by = self.request.query_params.get("order_by") or self.DEFAULT_ORDER_BY
+        return self.ORDERINGS[order_by]
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
@@ -3159,7 +3396,9 @@ class FlowsEndpoint(ListAPIMixin, BaseAPIView):
 
         queryset = queryset.prefetch_related("labels")
 
-        return self.filter_before_after(queryset, "modified_on")
+        queryset = self.filter_before_after(queryset, "modified_on")
+
+        return queryset.order_by(*self.get_ordering())
 
     @classmethod
     def get_read_explorer(cls):
@@ -3183,6 +3422,21 @@ class FlowsEndpoint(ListAPIMixin, BaseAPIView):
                     "name": "after",
                     "required": False,
                     "help": "Only return flows modified after this date, ex: 2017-01-28T18:00:00.000",
+                },
+                {
+                    "name": "order_by",
+                    "required": False,
+                    "help": "The order of results, one of: name, -name, created_on, -created_on (default)",
+                },
+                {
+                    "name": "limit",
+                    "required": False,
+                    "help": "The number of flows per page (max 250), ex: 50",
+                },
+                {
+                    "name": "offset",
+                    "required": False,
+                    "help": "Switches to limit/offset pagination and skips this number of flows, ex: 100",
                 },
             ],
         }
@@ -3227,7 +3481,7 @@ class FlowsLabelsEndpoint(ListAPIMixin, BaseAPIView):
     pagination_class = NameCursorPagination
 
     def filter_queryset(self, queryset):
-        org = self.request.user.get_org()
+        org = self.get_org()
         return org.flow_labels.all()
 
     @classmethod
@@ -3720,7 +3974,7 @@ class MediaEndpoint(BaseAPIView):
     permission = "msgs.msg_api"
 
     def post(self, request, format=None, *args, **kwargs):
-        org = self.request.user.get_org()
+        org = self.get_org()
         media_file = request.data.get("media_file", None)
         extension = request.data.get("extension", None)
 
@@ -3731,6 +3985,7 @@ class MediaEndpoint(BaseAPIView):
         return Response(dict(), status=status.HTTP_400_BAD_REQUEST)
 
 
+@api_gateway_expose(alias="api/v1/messages", methods=["GET"])
 class MessagesEndpoint(ListAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list messages in your account.
@@ -3748,6 +4003,8 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
      * **direction** - the direction of the message (one of "incoming" or "outgoing").
      * **type** - the type of the message (one of "inbox", "flow", "ivr").
      * **status** - the status of the message (one of "initializing", "queued", "wired", "sent", "delivered", "handled", "errored", "failed", "resent").
+     * **failed_reason** - why the platform stopped the message before or outside the provider exchange (`suspended`, `looping`, `error_limit`, `too_old`, `no_destination`), or `null`. This value does not expire.
+     * **error_logs** - present only when `error_logs=true`. A list of channel logs for this message, newest first, when the message has at least one error log or its status is `failed` or `errored`. Otherwise `[]`. Logs are only available within the channel log retention window. Each item has `created_on`, `description`, `is_error`, `method`, `url`, `request`, `response`, `response_status`, and `elapsed_ms`. `Authorization` header values are replaced with `********`.
      * **visibility** - the visibility of the message (one of "visible", "archived" or "deleted")
      * **text** - the text of the message received (string). Note this is the logical view and the message may have been received as multiple physical messages.
      * **attachments** - the attachments on the message (array of objects).
@@ -3758,6 +4015,8 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
 
     You can also filter by `folder` where folder is one of `inbox`, `flows`, `archived`, `outbox`, `incoming`, `failed` or `sent`.
     Note that you cannot filter by more than one of `contact`, `folder`, `label` or `broadcast` at the same time.
+
+    Pass `error_logs=true` to include channel logs for messages that failed, errored, or have an error log. The default is off, and any value other than a recognized true (`true`, `1`, `yes`, `y`) leaves it off. With the parameter on, prefer a smaller page via `limit` because each log includes the raw request and response. Without the parameter the response is unchanged apart from `failed_reason`, and no channel logs are read.
 
     Without any parameters this endpoint will return all incoming and outgoing messages ordered by creation date.
 
@@ -3790,7 +4049,8 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
                 "labels": [{"name": "Important", "uuid": "5a4eb79e-1b1f-4ae3-8700-09384cca385f"}],
                 "created_on": "2016-01-06T15:33:00.813162Z",
                 "sent_on": "2016-01-06T15:35:03.675716Z",
-                "modified_on": "2016-01-06T15:35:03.675716Z"
+                "modified_on": "2016-01-06T15:35:03.675716Z",
+                "failed_reason": null
             },
             ...
         }
@@ -3829,7 +4089,7 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
     }
 
     def derive_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
         folder = self.request.query_params.get("folder")
 
         if folder:
@@ -3845,7 +4105,7 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         # filter by id (optional)
         msg_id = self.get_int_param("id")
@@ -3897,6 +4157,23 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
         else:
             return self.filter_before_after(queryset, "created_on")
 
+    @property
+    def include_error_logs(self) -> bool:
+        return str_to_bool(self.request.query_params.get("error_logs", "false"))
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context["include_error_logs"] = self.include_error_logs
+        if self.include_error_logs:
+            context["error_logs_by_message_id"] = getattr(self, "_error_logs_by_message_id", {})
+        return context
+
+    def prepare_for_serialization(self, page, using: str):
+        if self.include_error_logs:
+            self._error_logs_by_message_id = load_error_logs_by_message_id(
+                page, self.request.user, self.get_org(), using
+            )
+
     @classmethod
     def get_read_explorer(cls):
         return {
@@ -3923,6 +4200,14 @@ class MessagesEndpoint(ListAPIMixin, BaseAPIView):
                     "help": "A folder name to filter by, one of: inbox, flows, archived, outbox, sent, incoming",
                 },
                 {"name": "label", "required": False, "help": "A label name or UUID to filter by, ex: Spam"},
+                {
+                    "name": "error_logs",
+                    "required": False,
+                    "help": (
+                        "Set to true to include channel logs for messages that failed, errored, or have an error "
+                        "log. Logs are only available within the channel log retention window. Prefer a smaller limit."
+                    ),
+                },
                 {
                     "name": "before",
                     "required": False,
@@ -4131,7 +4416,7 @@ class ResthookSubscribersEndpoint(ListAPIMixin, WriteAPIMixin, DeleteAPIMixin, B
     lookup_params = {"id": "id"}
 
     def get_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
         return self.model.objects.filter(resthook__org=org, is_active=True)
 
     def filter_queryset(self, queryset):
@@ -4288,6 +4573,7 @@ class ResthookEventsEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
+@api_gateway_expose(alias="api/v1/automation-flow-runs", methods=["GET"])
 class RunsEndpoint(ListAPIMixin, BaseAPIView):
     """
     This endpoint allows you to fetch flow runs. A run represents a single contact's path through a flow and is created
@@ -4372,7 +4658,7 @@ class RunsEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         # filter by flow (optional)
         flow_uuid = params.get("flow")
@@ -4451,6 +4737,7 @@ class RunsEndpoint(ListAPIMixin, BaseAPIView):
         }
 
 
+@api_gateway_expose(alias="api/v1/automation-flow-starts", methods=["GET", "POST"])
 class FlowStartsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
     """
     This endpoint allows you to list manual flow starts in your account, and add or start contacts in a flow.
@@ -4516,7 +4803,7 @@ class FlowStartsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
      * **urns** - the URNs you want to start in this flow (array of up to 100 strings, optional)
      * **restart_participants** - whether to restart participants already in this flow (optional, defaults to true)
      * **exclude_active** - whether to exclude contacts currently in other flow (optional, defaults to false)
-     * **params** - a dictionary of extra parameters to pass to the flow start (accessible via @trigger.params in your flow)
+     * **params** - a dictionary of extra parameters to pass to the flow start (accessible via @trigger.params in your flow, string values limited to 4096 characters)
 
     Example:
 
@@ -4708,13 +4995,19 @@ class TemplatesEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         active_translations = Prefetch(
-            "translations", queryset=TemplateTranslation.objects.filter(is_active=True), to_attr="active_translations"
+            "translations",
+            queryset=TemplateTranslation.objects.filter(is_active=True, channel__is_active=True),
+            to_attr="active_translations",
         )
 
-        queryset = org.templates.filter(translations__is_active=True).distinct().prefetch_related(active_translations)
+        queryset = (
+            org.templates.filter(translations__is_active=True, translations__channel__is_active=True)
+            .distinct()
+            .prefetch_related(active_translations)
+        )
 
         status = params.get("status", "A")
         queryset = queryset.filter(translations__status=status).distinct()
@@ -4792,7 +5085,7 @@ class TicketersEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         queryset = queryset.filter(org=org, is_active=True)
 
@@ -4800,6 +5093,10 @@ class TicketersEndpoint(ListAPIMixin, BaseAPIView):
         uuid = params.get("uuid")
         if uuid:
             queryset = queryset.filter(uuid=uuid)
+
+        sector_uuid = params.get("sector_uuid")
+        if sector_uuid:
+            queryset = queryset.filter(config__sector_uuid=sector_uuid)
 
         return self.filter_before_after(queryset, "created_on")
 
@@ -4869,7 +5166,7 @@ class ExternalServicesEndpoint(ListAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         queryset = queryset.filter(org=org, is_active=True)
         # filter by uuid (optional)
@@ -4921,6 +5218,7 @@ class TicketsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
      * **topic** - the topic of the ticket (object).
      * **body** - the body of the ticket (string).
      * **opened_on** - when this ticket was opened (datetime).
+     * **modified_on** - when this ticket was last modified (datetime), filterable as `before` and `after`.
 
     Example:
 
@@ -4951,7 +5249,7 @@ class TicketsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
 
     def filter_queryset(self, queryset):
         params = self.request.query_params
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         queryset = queryset.filter(org=org)
 
@@ -4980,7 +5278,7 @@ class TicketsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
             "assignee",
         )
 
-        return queryset
+        return self.filter_before_after(queryset, "modified_on")
 
     @classmethod
     def get_read_explorer(cls):
@@ -4994,6 +5292,16 @@ class TicketsEndpoint(ListAPIMixin, WriteAPIMixin, BaseAPIView):
                     "name": "contact",
                     "required": False,
                     "help": "A contact UUID to filter by, ex: 09d23a05-47fe-11e4-bfe9-b8f6b119e9ab",
+                },
+                {
+                    "name": "before",
+                    "required": False,
+                    "help": "Only return tickets modified before this date, ex: 2015-01-28T18:00:00.000",
+                },
+                {
+                    "name": "after",
+                    "required": False,
+                    "help": "Only return tickets modified after this date, ex: 2015-01-28T18:00:00.000",
                 },
             ],
         }
@@ -5010,11 +5318,18 @@ class TicketActionsEndpoint(BulkWriteAPIMixin, BaseAPIView):
 
         * _assign_ - Assign the tickets to the given user
         * _note_ - Add the given note to the tickets
+        * _change_topic_ - Move the tickets to the given topic
+        * _change_ticketer_ - Move the tickets to the given ticketer
         * _close_ - Close the tickets
         * _reopen_ - Re-open the tickets
 
     * **assignee** - the email of a user (string, optional)
     * **note** - the note to add to the tickets (string, optional)
+    * **topic** - the UUID of a topic (string, optional)
+    * **ticketer** - the UUID of a ticketer (string, optional)
+    * **external_id** - the identifier issued by the new ticketer's external system for the tickets being moved
+      (string, optional). Only meaningful for the `change_ticketer` action. When omitted, the existing
+      `external_id` is preserved so the link to the external system is not silently lost.
 
     Example:
 
@@ -5044,6 +5359,13 @@ class TicketActionsEndpoint(BulkWriteAPIMixin, BaseAPIView):
                 {"name": "action", "required": True, "help": "One of the following strings: " + ", ".join(actions)},
                 {"name": "assignee", "required": False, "help": "The email address of a user"},
                 {"name": "note", "required": False, "help": "The note text"},
+                {"name": "topic", "required": False, "help": "The UUID of a topic"},
+                {"name": "ticketer", "required": False, "help": "The UUID of a ticketer"},
+                {
+                    "name": "external_id",
+                    "required": False,
+                    "help": "The identifier issued by the new ticketer's external system (only for change_ticketer)",
+                },
             ],
         }
 
@@ -5140,7 +5462,7 @@ class UsersEndpoint(ListAPIMixin, BaseAPIView):
     pagination_class = DateJoinedCursorPagination
 
     def derive_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
 
         # limit to roles if specified
         roles = self.request.query_params.getlist("role")
@@ -5156,7 +5478,7 @@ class UsersEndpoint(ListAPIMixin, BaseAPIView):
         context = super().get_serializer_context()
 
         # build a map of users to roles so that serializing multiple users only uses on query per role
-        org = self.request.user.get_org()
+        org = self.get_org()
         user_roles = {}
         for role in OrgRole:
             for user in role.get_users(org):
@@ -5206,7 +5528,7 @@ class WorkspaceEndpoint(BaseAPIView):
     permission = "orgs.org_api"
 
     def get(self, request, *args, **kwargs):
-        org = request.user.get_org()
+        org = self.get_org()
         serializer = WorkspaceReadSerializer(org)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
@@ -5286,7 +5608,7 @@ class ProductsEndpoint(ListAPIMixin, BaseAPIView):
     pagination_class = CreatedOnCursorPagination
 
     def get_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
         catalog = org.catalogs.exclude(is_active=False).first()
         return Product.objects.filter(catalog=catalog)
 
@@ -5358,7 +5680,7 @@ class WhatsappFlowsEndpoint(ListAPIMixin, BaseAPIView):
     pagination_class = CreatedOnCursorPagination
 
     def get_queryset(self):
-        org = self.request.user.get_org()
+        org = self.get_org()
         return WhatsappFlow.objects.filter(org=org, is_active=True)
 
     def filter_queryset(self, queryset):
@@ -5396,7 +5718,12 @@ class EventsEndpoint(BaseAPIView):
         try:
             from temba.api.v2.services.events import fetch_events_for_org
 
-            processed_events = fetch_events_for_org(request.user, **serializer.validated_data)
+            org = self.get_org()
+            user = request.user or SimpleNamespace()
+            if not hasattr(user, "get_org") or not user.get_org():
+                user = SimpleNamespace(get_org=lambda: org)
+
+            processed_events = fetch_events_for_org(user, **serializer.validated_data)
 
             return Response(processed_events)
         except Exception as e:
@@ -5434,6 +5761,7 @@ class EventsEndpoint(BaseAPIView):
         }
 
 
+@api_gateway_expose(alias="api/v1/events", methods=["GET"])
 class EventsV2Endpoint(BaseAPIView):
     permission = "orgs.org_api"
 
@@ -5501,7 +5829,12 @@ class EventsGroupByCountEndpoint(BaseAPIView):
         try:
             from temba.api.v2.services.events import fetch_event_counts_for_org
 
-            processed_events = fetch_event_counts_for_org(request.user, **serializer.validated_data)
+            org = self.get_org()
+            user = request.user or SimpleNamespace()
+            if not hasattr(user, "get_org") or not user.get_org():
+                user = SimpleNamespace(get_org=lambda: org)
+
+            processed_events = fetch_event_counts_for_org(user, **serializer.validated_data)
 
             return Response(processed_events)
         except Exception as e:
@@ -5536,3 +5869,48 @@ class EventsGroupByCountEndpoint(BaseAPIView):
                 {"name": "table", "required": False, "help": "Required when silver=true; silver table name"},
             ],
         }
+
+
+class EventsHealthCheckEndpoint(views.APIView):
+    """
+    Health check endpoint for get_events functionality.
+    Tests if the fetch_events_for_org service is working correctly.
+    Uses a project_id from environment variable EVENTS_HEALTH_CHECK_PROJECT_UUID.
+    Returns 200 if healthy, 503 if there's an error.
+    """
+
+    permission_classes = []  # No authentication required for health checks
+
+    def get(self, request, *args, **kwargs):
+        try:
+            # Get project_id from environment variable (assumed to be valid UUID string)
+            project_id = os.environ.get("EVENTS_HEALTH_CHECK_PROJECT_UUID")
+
+            # Prepare minimal test parameters (last 24 hours, limit 1 for quick check)
+            date_end = timezone.now()
+            date_start = date_end - timedelta(hours=24)
+
+            # Format dates as UTC ISO strings with Z suffix
+            date_start_str = date_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            date_end_str = date_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+            # Check if events are available for this project
+            dl_get_events(
+                project=project_id,
+                date_start=date_start_str,
+                date_end=date_end_str,
+                limit=1,
+            )
+
+            # If we got here without exception, the service is working
+            return Response(
+                {"status": "healthy", "message": "get_events service is operational"},
+                status=status.HTTP_200_OK,
+            )
+
+        except Exception as e:
+            # Return 503 if there's any error
+            return Response(
+                {"status": "error", "message": str(e)},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )

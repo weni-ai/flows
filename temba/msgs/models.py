@@ -496,12 +496,14 @@ class Msg(models.Model):
     FAILED_ERROR_LIMIT = "E"  # courier tried to send the message but we reached error limit
     FAILED_TOO_OLD = "O"  # message has been queued for too long and too late to send message
     FAILED_NO_DESTINATION = "D"  # no compatible channel + URN destination found
+    FAILED_OTHER_OWNER = "H"  # another service owns the WhatsApp thread; Courier writes this letter
     FAILED_CHOICES = (
         (FAILED_SUSPENDED, "Suspended"),
         (FAILED_LOOPING, "Looping"),
         (FAILED_ERROR_LIMIT, "Error Limit"),
         (FAILED_TOO_OLD, "Too Old"),
         (FAILED_NO_DESTINATION, "No Destination"),
+        (FAILED_OTHER_OWNER, _("Another service has the conversation")),
     )
 
     MEDIA_GPS = "geo"
@@ -584,7 +586,7 @@ class Msg(models.Model):
         return messages
 
     @classmethod
-    def fail_old_messages(cls):  # pragma: needs cover
+    def fail_old_messages(cls):
         """
         Looks for any errored or queued messages more than a week old and fails them. Messages that old would
         probably be confusing to go out.
@@ -853,8 +855,10 @@ class Msg(models.Model):
 
     @classmethod
     def apply_action_resend(cls, user, msgs):
-        if msgs:
-            mailroom.get_client().msg_resend(msgs[0].org.id, [m.id for m in msgs])
+        # Empty reason is not H. A SQL exclude on the letter drops NULL, so compare in Python.
+        eligible = [msg for msg in msgs if msg.failed_reason != cls.FAILED_OTHER_OWNER]
+        if eligible:
+            mailroom.get_client().msg_resend(eligible[0].org.id, [msg.id for msg in eligible])
 
     class Meta:
         indexes = [
@@ -1558,3 +1562,22 @@ class MessageExportAssetStore(BaseExportAssetStore):
     directory = "message_exports"
     permission = "msgs.msg_export"
     extensions = ("xlsx",)
+
+
+class ManagedTriggerGroup(models.Model):
+    """
+    Stable association between a flow and the platform-managed static group used as
+    Catch All scope for WhatsApp broadcasts that carry trigger_flow_uuid with urns/contacts.
+    """
+
+    org = models.ForeignKey(Org, on_delete=models.PROTECT, related_name="managed_trigger_groups")
+    flow = models.OneToOneField("flows.Flow", on_delete=models.CASCADE, related_name="managed_trigger_group")
+    group = models.OneToOneField(ContactGroup, on_delete=models.CASCADE, related_name="managed_trigger_group_link")
+    created_on = models.DateTimeField(default=timezone.now)
+    modified_on = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        indexes = [models.Index(fields=["org"], name="msgs_mtg_org_idx")]
+
+    def __str__(self):  # pragma: no cover
+        return f"ManagedTriggerGroup[flow={self.flow_id} group={self.group_id}]"

@@ -7,20 +7,29 @@ from unittest.mock import MagicMock, patch
 
 from openpyxl import load_workbook
 from rest_framework import status
+from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.response import Response
 from rest_framework.test import APIClient
+from weni.internal.models import Project
 
 from django.contrib.auth import get_user_model
+from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.utils import timezone
 
 from temba.api.auth.jwt import OptionalJWTAuthentication
-from temba.api.v2.internals.contacts.services import ContactDownloadByStatusService, ContactImportDeduplicationService
+from temba.api.v2.internals.contacts.serializers import CleanContactFieldsSerializer
+from temba.api.v2.internals.contacts.services import (
+    CleanContactFieldsService,
+    ContactDownloadByStatusService,
+    ContactImportDeduplicationService,
+)
 from temba.api.v2.internals.helpers import get_object_or_404
 from temba.api.v2.internals.views import JWTAuthMockMixin
 from temba.api.v2.validators import LambdaURLValidator
+from temba.api.weni_jwt_test_utils import WeniJWTTestMixin
 from temba.channels.models import Channel
 from temba.contacts.models import ContactField
 from temba.msgs.models import Msg
@@ -36,6 +45,15 @@ CONTACT_FIELDS_ENDPOINT_PATH = "temba.api.v2.internals.contacts.views.InternalCo
 CONTACTS_IMPORT_UPLOAD_PATH = "temba.api.v2.internals.contacts.views.ContactsImportUploadView"
 CONTACTS_IMPORT_CONFIRM_PATH = "temba.api.v2.internals.contacts.views.ContactsImportConfirmView"
 GROUPS_CONTACT_FIELDS_PATH = "temba.api.v2.internals.contacts.views.GroupsContactFieldsView"
+
+OIDC_TEST_SETTINGS = dict(
+    OIDC_OP_TOKEN_ENDPOINT="https://example.com/token",
+    OIDC_OP_USER_ENDPOINT="https://example.com/user",
+    OIDC_RP_CLIENT_ID="test-client-id",
+    OIDC_RP_CLIENT_SECRET="test-client-secret",
+)
+OIDC_AUTHENTICATE_PATH = "weni.internal.authenticators.InternalOIDCAuthentication.authenticate"
+LAMBDA_STS_URL_PREFIX = "https://sts.amazonaws.com/"
 
 
 def skip_authentication(endpoint_path: str):
@@ -135,44 +153,83 @@ def create_failing_fake_s3_classes():
     return FakeS3Client, FakeBoto3
 
 
-class InternalContactViewTest(TembaTest):
+class InternalContactViewTest(WeniJWTTestMixin, TembaTest):
     def test_request_without_token(self):
         url = "/api/v2/internals/contacts"
         response = self.client.post(url)
 
-        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.status_code, 401)
 
     def test_request_with_invalid_token(self):
-        url = "/api/v2/internals/contacts?token=invalidtoken"
-        response = self.client.post(url)
+        url = "/api/v2/internals/contacts"
+        response = self.client.post(url, HTTP_X_WENI_AUTH="invalidtoken")
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_request_without_internal_claim(self):
+        project = Project.objects.create(name="Test project", created_by=self.user, modified_by=self.user)
+        token = self.sign_internal_jwt(
+            project_uuid=str(project.project_uuid),
+            can_communicate_internally=False,
+        )
+        response = self.client.post(
+            "/api/v2/internals/contacts",
+            data={"contacts": []},
+            content_type="application/json",
+            HTTP_X_WENI_AUTH=token,
+        )
 
         self.assertEqual(response.status_code, 403)
 
-    def test_request_without_body(self):
-        with override_settings(BILLING_FIXED_ACCESS_TOKEN="12345"):
-            url = "/api/v2/internals/contacts?token=12345"
-            response = self.client.post(url)
+    def test_jwt_without_tenant_claim_is_unauthorized(self):
+        token = self.sign_internal_jwt(can_communicate_internally=True)
+        response = self.client.post(
+            "/api/v2/internals/contacts",
+            data={"contacts": []},
+            content_type="application/json",
+            HTTP_X_WENI_AUTH=token,
+        )
 
-            self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 401)
+
+    def test_request_without_body(self):
+        project = Project.objects.create(name="Test project", created_by=self.user, modified_by=self.user)
+        response = self.client.post(
+            "/api/v2/internals/contacts",
+            **self.jwt_headers(project_uuid=str(project.project_uuid)),
+        )
+
+        self.assertEqual(response.status_code, 400)
 
     def test_get_contacts(self):
-        with override_settings(BILLING_FIXED_ACCESS_TOKEN="12345"):
-            contact1 = self.create_contact("Magnus", urns=["twitterid:123456"])
-            contact2 = self.create_contact("Nakamura", urns=["whatsapp:5561123456789"])
+        contact1 = self.create_contact("Magnus", urns=["twitterid:123456"])
+        contact2 = self.create_contact("Nakamura", urns=["whatsapp:5561123456789"])
 
-            url = "/api/v2/internals/contacts?token=12345"
-            response = self.client.post(
-                url,
-                data={"contacts": [str(contact1.uuid), str(contact2.uuid)]},
-                content_type="application/json",
-            )
-            data = response.json()
+        response = self.client.post(
+            "/api/v2/internals/contacts",
+            data={"contacts": [str(contact1.uuid), str(contact2.uuid)]},
+            content_type="application/json",
+            **self.jwt_headers(project_uuid=str(self.project.project_uuid)),
+        )
+        data = response.json()
 
-            self.assertEqual(response.status_code, 200)
-            self.assertTrue("results" in data)
-            self.assertEqual(len(data.get("results")), 2)
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue("results" in data)
+        self.assertEqual(len(data.get("results")), 2)
+        self.assertContains(response, str(contact1.uuid))
 
-            self.assertContains(response, str(contact1.uuid))
+    def test_rejects_contact_from_other_project(self):
+        other_project = Project.objects.create(name="Other project", created_by=self.user, modified_by=self.user)
+        contact = self.create_contact("Magnus", urns=["twitterid:123456"])
+
+        response = self.client.post(
+            "/api/v2/internals/contacts",
+            data={"contacts": [str(contact.uuid)]},
+            content_type="application/json",
+            **self.jwt_headers(project_uuid=str(other_project.project_uuid)),
+        )
+
+        self.assertEqual(response.status_code, 404)
 
 
 class ContactsExportByStatusViewTest(TembaTest):
@@ -559,6 +616,7 @@ class ListContactFieldsEndpointTest(TembaTest):
         self.assertEqual(data.get("results"), expected_result)
 
 
+@override_settings(**OIDC_TEST_SETTINGS)
 class UpdateContactFieldsViewTest(TembaTest):
     @patch.object(LambdaURLValidator, "protected_resource")
     def test_request_without_body(self, mock_protected_resource):
@@ -738,6 +796,487 @@ class UpdateContactFieldsViewTest(TembaTest):
         nickname_field = ContactField.get_by_key(contact.org, "nickname")
         self.assertEqual(contact.get_field_display(nickname_field), "Felix")
 
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_update_contact_name_too_long(self, mr_mocks, mock_protected_resource):
+        self.create_contact("Too Long", urns=["twitterid:44444"])
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:44444",
+            "contact_fields": {"name": "x" * 101},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"contact_fields": {"name": ["Contact name can't exceed 100 characters"]}},
+        )
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_update_contact_name_empty(self, mr_mocks, mock_protected_resource):
+        self.create_contact("Empty Test", urns=["twitterid:55555"])
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:55555",
+            "contact_fields": {"name": "   "},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json(),
+            {"contact_fields": {"name": ["Contact name can't be empty"]}},
+        )
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_update_custom_field_with_case_insensitive_key(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Case Test", urns=["twitterid:77777"])
+        self.create_field("nickname", "Apelido")
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:77777",
+            "contact_fields": {"Nickname": "CaseOk"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"message": "Contact fields updated successfully"})
+
+        contact.refresh_from_db()
+        nickname_field = ContactField.get_by_key(contact.org, "nickname")
+        self.assertEqual(contact.get_field_display(nickname_field), "CaseOk")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_unknown_field_key_is_silently_ignored(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Ignore Test", urns=["twitterid:66666"])
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:66666",
+            "contact_fields": {"nonexistent_field": "should be ignored", "name": "Updated"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"message": "Contact fields updated successfully"})
+
+        contact.refresh_from_db()
+        self.assertEqual(contact.name, "Updated")
+        self.assertIsNone(ContactField.get_by_key(self.org, "nonexistent_field"))
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_creates_segment_and_orderform_when_missing(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Person", urns=["twitterid:99999"])
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="segment").exists())
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="orderform").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:99999",
+            "contact_fields": {"segment": "seg-a", "orderform": "form-b"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ContactField.user_fields.filter(org=self.org, key="segment").exists())
+        self.assertTrue(ContactField.user_fields.filter(org=self.org, key="orderform").exists())
+
+        contact.refresh_from_db()
+        segment_f = ContactField.get_by_key(self.org, "segment")
+        orderform_f = ContactField.get_by_key(self.org, "orderform")
+        self.assertEqual(contact.get_field_display(segment_f), "seg-a")
+        self.assertEqual(contact.get_field_display(orderform_f), "form-b")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_creates_email_when_missing(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Email Test", urns=["twitterid:55555"])
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="email").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:55555",
+            "contact_fields": {"email": "user@example.com"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ContactField.user_fields.filter(org=self.org, key="email").exists())
+
+        contact.refresh_from_db()
+        email_f = ContactField.get_by_key(self.org, "email")
+        self.assertEqual(contact.get_field_display(email_f), "user@example.com")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_creates_marketing_opt_in_when_missing(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Marketing Opt-in Test", urns=["twitterid:77777"])
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="marketing_opt_in").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:77777",
+            "contact_fields": {"marketing_opt_in": "false"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ContactField.user_fields.filter(org=self.org, key="marketing_opt_in").exists())
+
+        contact.refresh_from_db()
+        field = ContactField.get_by_key(self.org, "marketing_opt_in")
+        self.assertEqual(contact.get_field_display(field), "false")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_creates_session_when_missing(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Session Test", urns=["twitterid:66666"])
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="session").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:66666",
+            "contact_fields": {"session": "session-abc123"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ContactField.user_fields.filter(org=self.org, key="session").exists())
+
+        contact.refresh_from_db()
+        session_f = ContactField.get_by_key(self.org, "session")
+        self.assertEqual(contact.get_field_display(session_f), "session-abc123")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_creates_vtex_account_when_missing(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("VtexAccount Test", urns=["twitterid:67676"])
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="vtex_account").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:67676",
+            "contact_fields": {"vtex_account": "mystore"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ContactField.user_fields.filter(org=self.org, key="vtex_account").exists())
+
+        contact.refresh_from_db()
+        vtex_account_f = ContactField.get_by_key(self.org, "vtex_account")
+        self.assertEqual(contact.get_field_display(vtex_account_f), "mystore")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_recreates_segment_and_orderform_when_inactive(self, mr_mocks, mock_protected_resource):
+        """
+        When segment/orderform fields exist but are inactive (is_active=False), the lookup must
+        skip them and auto-create new active fields so mailroom can resolve the asset.
+        """
+        contact = self.create_contact("Inactive Test", urns=["twitterid:77777"])
+
+        seg_field = ContactField.get_or_create(self.org, self.admin, "segment", label="segment")
+        of_field = ContactField.get_or_create(self.org, self.admin, "orderform", label="orderform")
+        seg_field.release(self.admin)
+        of_field.release(self.admin)
+
+        self.assertFalse(ContactField.user_fields.active_for_org(org=self.org).filter(key="segment").exists())
+        self.assertFalse(ContactField.user_fields.active_for_org(org=self.org).filter(key="orderform").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:77777",
+            "contact_fields": {"segment": "seg-new", "orderform": "form-new"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(ContactField.user_fields.active_for_org(org=self.org).filter(key="segment").exists())
+        self.assertTrue(ContactField.user_fields.active_for_org(org=self.org).filter(key="orderform").exists())
+
+        contact.refresh_from_db()
+        segment_f = ContactField.get_by_key(self.org, "segment")
+        orderform_f = ContactField.get_by_key(self.org, "orderform")
+        self.assertEqual(contact.get_field_display(segment_f), "seg-new")
+        self.assertEqual(contact.get_field_display(orderform_f), "form-new")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_skips_auto_create_when_org_at_field_limit(self, mr_mocks, mock_protected_resource):
+        """
+        When active user field count >= org limit, segment/orderform must not be auto-created
+        (and contact.modify runs only if there are other mods).
+        """
+        self.create_contact("LimitTest", urns=["twitterid:88888"])
+
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="segment").exists())
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="orderform").exists())
+
+        self.create_field("filler_for_limit", "Filler For Limit")
+        count = ContactField.user_fields.count_active_for_org(org=self.org)
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+        url = "/api/v2/internals/update_contacts_fields"
+
+        with self.assertLogs("temba.api.v2.internals.contacts.serializers", level="WARNING") as log_cm:
+            with override_settings(ORG_LIMIT_DEFAULTS={"fields": count}):
+                body = {
+                    "project": self.org.proj_uuid,
+                    "contact_urn": "twitterid:88888",
+                    "contact_fields": {"segment": "no-op", "orderform": "no-op"},
+                }
+                response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"message": "Contact fields updated successfully"})
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="segment").exists())
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="orderform").exists())
+        self.assertIsNone(ContactField.get_by_key(self.org, "segment"))
+        self.assertIsNone(ContactField.get_by_key(self.org, "orderform"))
+
+        joined = "\n".join(log_cm.output)
+        self.assertIn("Skipping auto-create of contact field", joined)
+        self.assertIn("field limit reached", joined)
+        self.assertIn("segment", joined)
+        self.assertIn("orderform", joined)
+
+        # No field mods apply when fallback is skipped at limit, so mailroom is not invoked.
+        self.assertEqual(mr_mocks.calls["contact_modify"], [])
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_fallback_creates_back_in_stock_sku_when_missing(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Back In Stock Test", urns=["twitterid:56565"])
+        self.assertFalse(ContactField.user_fields.filter(org=self.org, key="back_in_stock_sku").exists())
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:56565",
+            "contact_fields": {"Back_In_Stock_SKU": "SKU-123"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        field = ContactField.get_by_key(self.org, "back_in_stock_sku")
+        self.assertIsNotNone(field)
+        self.assertEqual(field.label, "back_in_stock_sku")
+        self.assertEqual(field.value_type, ContactField.TYPE_TEXT)
+
+        contact.refresh_from_db()
+        self.assertEqual(contact.get_field_display(field), "SKU-123")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_back_in_stock_sku_reuses_existing_field(self, mr_mocks, mock_protected_resource):
+        contact = self.create_contact("Back In Stock Reuse", urns=["twitterid:56566"])
+        existing = self.create_field("back_in_stock_sku", "Back in stock SKU")
+        count = ContactField.user_fields.count_active_for_org(org=self.org)
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+
+        url = "/api/v2/internals/update_contacts_fields"
+        body = {
+            "project": self.org.proj_uuid,
+            "contact_urn": "twitterid:56566",
+            "contact_fields": {"back_in_stock_sku": "SKU-456"},
+        }
+
+        response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(ContactField.user_fields.count_active_for_org(org=self.org), count)
+        self.assertEqual(ContactField.get_by_key(self.org, "back_in_stock_sku").id, existing.id)
+
+        contact.refresh_from_db()
+        self.assertEqual(contact.get_field_display(existing), "SKU-456")
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_back_in_stock_sku_skipped_when_org_at_field_limit(self, mr_mocks, mock_protected_resource):
+        self.create_contact("Back In Stock Limit", urns=["twitterid:56567"])
+        self.create_field("filler_for_limit", "Filler For Limit")
+        count = ContactField.user_fields.count_active_for_org(org=self.org)
+
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+        url = "/api/v2/internals/update_contacts_fields"
+
+        with self.assertLogs("temba.api.v2.internals.contacts.serializers", level="WARNING") as log_cm:
+            with override_settings(ORG_LIMIT_DEFAULTS={"fields": count}):
+                body = {
+                    "project": self.org.proj_uuid,
+                    "contact_urn": "twitterid:56567",
+                    "contact_fields": {"back_in_stock_sku": "SKU-789"},
+                }
+                response = self.client.patch(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(ContactField.get_by_key(self.org, "back_in_stock_sku"))
+        joined = "\n".join(log_cm.output)
+        self.assertIn("field limit reached", joined)
+        self.assertIn("back_in_stock_sku", joined)
+
+
+@override_settings(**OIDC_TEST_SETTINGS)
+class UpdateContactFieldsViewInternalAuthTest(TembaTest):
+    url = "/api/v2/internals/update_contacts_fields"
+
+    def setUp(self):
+        super().setUp()
+        content_type = ContentType.objects.get_for_model(User)
+        self.internal_user = self.create_user("internal-service@weni.ai")
+        self.internal_user.user_permissions.create(codename="can_communicate_internally", content_type=content_type)
+        self.plain_user = self.create_user("plain-oidc-user@weni.ai")
+
+        self.contact = self.create_contact("Internal Auth", urns=["twitterid:90909"])
+        self.nickname = self.create_field("nickname", "Apelido")
+        self.body = {
+            "project": str(self.org.proj_uuid),
+            "contact_urn": "twitterid:90909",
+            "contact_fields": {"nickname": "Felix"},
+        }
+
+    def _patch(self, headers=None):
+        return self.client.patch(self.url, data=self.body, content_type="application/json", **(headers or {}))
+
+    def _assert_contact_unchanged(self, mr_mocks):
+        # DRF marks the test transaction for rollback on error responses, so check mailroom instead of the DB.
+        self.assertEqual(mr_mocks.calls["contact_modify"], [])
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    def test_internal_user_with_permission_updates_fields(self, mr_mocks):
+        with patch(OIDC_AUTHENTICATE_PATH, return_value=(self.internal_user, "oidc-token")):
+            response = self._patch({"HTTP_AUTHORIZATION": "Bearer oidc-token"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"message": "Contact fields updated successfully"})
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.get_field_display(self.nickname), "Felix")
+
+    @mock_mailroom
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_oidc_user_without_permission_is_forbidden(self, mr_mocks, mock_protected_resource):
+        with patch(OIDC_AUTHENTICATE_PATH, return_value=(self.plain_user, "oidc-token")):
+            response = self._patch({"HTTP_AUTHORIZATION": "Bearer oidc-token"})
+
+        self.assertEqual(response.status_code, 403)
+        mock_protected_resource.assert_not_called()
+        self._assert_contact_unchanged(mr_mocks)
+
+    @mock_mailroom
+    def test_rejected_oidc_token_is_unauthorized(self, mr_mocks):
+        with patch(OIDC_AUTHENTICATE_PATH, side_effect=AuthenticationFailed("Invalid token")):
+            response = self._patch({"HTTP_AUTHORIZATION": "Bearer bad-token"})
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {"detail": "Invalid token"})
+        self._assert_contact_unchanged(mr_mocks)
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com", LAMBDA_VALIDATION_URL=[LAMBDA_STS_URL_PREFIX])
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_lambda_sts_bearer_skips_oidc(self, mr_mocks, mock_protected_resource):
+        mock_protected_resource.return_value = Response({"message": "Access granted!"}, status=status.HTTP_200_OK)
+        sts_url = f"{LAMBDA_STS_URL_PREFIX}?Action=GetCallerIdentity&Version=2011-06-15"
+
+        with patch(OIDC_AUTHENTICATE_PATH) as mock_oidc_authenticate:
+            response = self._patch({"HTTP_AUTHORIZATION": f"Bearer {sts_url}"})
+
+        self.assertEqual(response.status_code, 200)
+        mock_oidc_authenticate.assert_not_called()
+        mock_protected_resource.assert_called_once()
+        self.contact.refresh_from_db()
+        self.assertEqual(self.contact.get_field_display(self.nickname), "Felix")
+
+    @mock_mailroom
+    @override_settings(LAMBDA_VALIDATION_URL=[LAMBDA_STS_URL_PREFIX])
+    @patch.object(LambdaURLValidator, "protected_resource")
+    def test_lambda_rejected_identity_keeps_validator_response(self, mr_mocks, mock_protected_resource):
+        mock_protected_resource.return_value = Response(
+            {"message": "Invalid arn"}, status=status.HTTP_401_UNAUTHORIZED
+        )
+
+        response = self._patch({"HTTP_AUTHORIZATION": f"Bearer {LAMBDA_STS_URL_PREFIX}?Action=GetCallerIdentity"})
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"message": "Invalid arn"})
+        self._assert_contact_unchanged(mr_mocks)
+
+    @mock_mailroom
+    def test_request_without_credentials_is_rejected(self, mr_mocks):
+        response = self._patch()
+
+        # LambdaURLValidator answers a missing Authorization header with 500, as it did before it became a permission.
+        self.assertEqual(response.status_code, 500)
+        self._assert_contact_unchanged(mr_mocks)
+
 
 class PatchedJWTAuthMixin(JWTAuthMockMixin):
     def _mock_jwt_authenticate(self, request, *args, **kwargs):
@@ -750,6 +1289,228 @@ class PatchedJWTAuthMixin(JWTAuthMockMixin):
         return result
 
 
+class CleanContactsFieldsViewTest(JWTAuthMockMixin, TembaTest):
+    def setUp(self):
+        super().setUp()
+        self.url = "/api/v2/internals/clean_contacts_fields"
+        self.org.proj_uuid = uuid.uuid4()
+        self.org.save(update_fields=("proj_uuid",))
+        self.org2.proj_uuid = uuid.uuid4()
+        self.org2.save(update_fields=("proj_uuid",))
+        self.jwt_payload_patch = {"project_uuid": str(self.org.proj_uuid)}
+
+    def _mock_jwt_authenticate(self, request, *args, **kwargs):
+        result = super()._mock_jwt_authenticate(request, *args, **kwargs)
+        if getattr(self, "jwt_payload_patch", None):
+            request.jwt_payload.update(self.jwt_payload_patch)
+            request.project_uuid = request.jwt_payload.get("project_uuid")
+            request.channel_uuid = request.jwt_payload.get("channel_uuid")
+        return result
+
+    def _set_jwt_payload(self, **kwargs):
+        self.jwt_payload_patch = kwargs
+
+    def test_project_uuid_is_required(self):
+        response = self.client.post(self.url, data={}, content_type="application/json", **self.auth_headers)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "project_uuid is required"})
+
+    def test_requires_contact_identifier(self):
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(self.org.proj_uuid)},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"non_field_errors": ["Either contact_uuid or contact_urn is required"]})
+
+    def test_returns_project_not_found(self):
+        self._set_jwt_payload(project_uuid=None)
+
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(uuid.uuid4()), "contact_uuid": str(uuid.uuid4())},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json(), {"error": "Project not found"})
+
+    def test_rejects_project_uuid_different_from_token(self):
+        self._set_jwt_payload(project_uuid=str(self.org.proj_uuid))
+
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(self.org2.proj_uuid), "contact_uuid": str(uuid.uuid4())},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json(), {"error": "project_uuid does not match token"})
+
+    def test_rejects_both_contact_uuid_and_contact_urn(self):
+        contact = self.create_contact("Dual Identifier", urns=["whatsapp:5511666666666"])
+
+        response = self.client.post(
+            self.url,
+            data={
+                "project_uuid": str(self.org.proj_uuid),
+                "contact_uuid": str(contact.uuid),
+                "contact_urn": "whatsapp:5511666666666",
+            },
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"non_field_errors": ["Provide only one of contact_uuid or contact_urn"]})
+
+    def test_returns_contact_uuid_not_found(self):
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(self.org.proj_uuid), "contact_uuid": str(uuid.uuid4())},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"contact_uuid": ["Contact not found"]})
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    def test_cleans_contact_fields_by_contact_uuid(self, mr_mocks):
+        User.objects.create_user("super@user.com", "super@user.com")
+        contact = self.create_contact("UUID Contact", urns=["whatsapp:5511999999999"])
+        self.create_field("nickname", "Nickname")
+        self.create_field("team", "Team")
+        self.set_contact_field(contact, "nickname", "Felix")
+        self.set_contact_field(contact, "team", "A-Team")
+
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(self.org.proj_uuid), "contact_uuid": str(contact.uuid)},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"message": "Contact fields cleaned successfully", "cleared_fields_count": 2},
+        )
+
+        contact.refresh_from_db()
+        nickname_field = ContactField.get_by_key(self.org, "nickname")
+        team_field = ContactField.get_by_key(self.org, "team")
+        self.assertIsNone(contact.get_field_value(nickname_field))
+        self.assertIsNone(contact.get_field_value(team_field))
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="super@user.com")
+    def test_cleans_contact_fields_by_contact_urn(self, mr_mocks):
+        User.objects.create_user("super@user.com", "super@user.com")
+        contact = self.create_contact("URN Contact", urns=["whatsapp:5511888888888"])
+        self.create_field("nickname", "Nickname")
+        self.set_contact_field(contact, "nickname", "Felix")
+
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(self.org.proj_uuid), "contact_urn": "whatsapp:5511888888888"},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"message": "Contact fields cleaned successfully", "cleared_fields_count": 1},
+        )
+
+        contact.refresh_from_db()
+        nickname_field = ContactField.get_by_key(self.org, "nickname")
+        self.assertIsNone(contact.get_field_value(nickname_field))
+
+    @mock_mailroom
+    @override_settings(INTERNAL_USER_EMAIL="missing-internal@example.com")
+    def test_uses_jwt_email_as_actor_when_available(self, mr_mocks):
+        User.objects.create_user("jwt-user@example.com", "jwt-user@example.com")
+        self._set_jwt_payload(project_uuid=str(self.org.proj_uuid), email="jwt-user@example.com")
+
+        contact = self.create_contact("JWT Contact", urns=["whatsapp:5511777777777"])
+        self.create_field("nickname", "Nickname")
+        self.set_contact_field(contact, "nickname", "Felix")
+
+        response = self.client.post(
+            self.url,
+            data={"project_uuid": str(self.org.proj_uuid), "contact_uuid": str(contact.uuid)},
+            content_type="application/json",
+            **self.auth_headers,
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"message": "Contact fields cleaned successfully", "cleared_fields_count": 1},
+        )
+
+        contact.refresh_from_db()
+        nickname_field = ContactField.get_by_key(self.org, "nickname")
+        self.assertIsNone(contact.get_field_value(nickname_field))
+
+
+class CleanContactFieldsSerializerTest(TembaTest):
+    def test_invalid_contact_urn_raises_validation_error(self):
+        serializer = CleanContactFieldsSerializer(
+            data={"contact_urn": "whatsapp:missing"},
+            context={"org": self.org},
+        )
+
+        self.assertFalse(serializer.is_valid())
+        self.assertEqual(serializer.errors, {"contact_urn": ["Contact URN not found"]})
+
+
+class CleanContactFieldsServiceTest(TembaTest):
+    def test_get_actor_falls_back_to_org_modified_by(self):
+        self.assertEqual(CleanContactFieldsService._get_actor(self.org), self.org.modified_by)
+
+    def test_get_actor_falls_back_to_org_created_by(self):
+        self.org.modified_by = None
+        self.assertEqual(CleanContactFieldsService._get_actor(self.org), self.org.created_by)
+
+    def test_clear_returns_zero_when_contact_has_no_fields(self):
+        contact = self.create_contact("No Fields", urns=["whatsapp:5511555555555"])
+
+        self.assertEqual(CleanContactFieldsService.clear(self.org, contact), 0)
+
+    def test_clear_returns_zero_when_contact_fields_cannot_be_resolved(self):
+        contact = self.create_contact("Unknown Fields", urns=["whatsapp:5511444444444"])
+        contact.fields = {str(uuid.uuid4()): {"text": "value"}}
+        contact.save(update_fields=("fields",))
+
+        self.assertEqual(CleanContactFieldsService.clear(self.org, contact), 0)
+
+    def test_clear_raises_when_no_actor_is_available(self):
+        contact = self.create_contact("No Actor", urns=["whatsapp:5511333333333"])
+        self.create_field("nickname", "Nickname")
+        self.set_contact_field(contact, "nickname", "Felix")
+
+        self.org.modified_by = None
+        self.org.created_by = None
+
+        with override_settings(INTERNAL_USER_EMAIL="missing-internal@example.com"):
+            with patch.object(CleanContactFieldsService, "_get_user_by_email", return_value=None):
+                with self.assertRaises(ValidationError) as ctx:
+                    CleanContactFieldsService.clear(self.org, contact)
+
+        self.assertEqual(str(ctx.exception), "['No user available to clear contact fields']")
+
+
+@override_settings(**OIDC_TEST_SETTINGS)
 class UpdateContactFieldsViewJWTTest(PatchedJWTAuthMixin, TembaTest):
     jwt_patch_target = "temba.api.auth.jwt.OptionalJWTAuthentication.authenticate"
 
@@ -901,6 +1662,74 @@ class InternalContactFieldsEndpointTest(TembaTest):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json(), {"error": "At least either a channel or a project is required"})
 
+    @skip_authentication(endpoint_path=CONTACT_FIELDS_ENDPOINT_PATH)
+    def test_get_rejects_attached_org_mismatch(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import InternalContactFieldsEndpoint
+
+        view = InternalContactFieldsEndpoint()
+        raw = APIRequestFactory().get(f"/api/v2/internals/contacts_fields?project={uuid.uuid4()}")
+        request = view.initialize_request(raw)
+        request.org = self.org
+        response = view.get(request)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data, {"error": "Project mismatch"})
+
+    @skip_authentication(endpoint_path=CONTACT_FIELDS_ENDPOINT_PATH)
+    def test_post_rejects_attached_org_mismatch(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import InternalContactFieldsEndpoint
+
+        view = InternalContactFieldsEndpoint()
+        raw = APIRequestFactory().post(
+            "/api/v2/internals/contacts_fields",
+            {"project": str(uuid.uuid4()), "label": "Nick", "value_type": "text"},
+            format="json",
+        )
+        request = view.initialize_request(raw)
+        request.org = self.org
+        response = view.post(request)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data, {"error": "Project mismatch"})
+
+    @skip_authentication(endpoint_path=CONTACT_FIELDS_ENDPOINT_PATH)
+    def test_post_uses_attached_org_when_project_matches(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import InternalContactFieldsEndpoint
+
+        view = InternalContactFieldsEndpoint()
+        raw = APIRequestFactory().post(
+            "/api/v2/internals/contacts_fields",
+            {"project": str(self.org.proj_uuid), "label": "Nick", "value_type": "text"},
+            format="json",
+        )
+        request = view.initialize_request(raw)
+        request.org = self.org
+        request.user = self.admin
+        view.post(request)
+        self.assertEqual(view.org.id, self.org.id)
+
+    def test_get_request_email_prefers_jwt_then_trusted_body(self):
+        from temba.api.v2.internals.contacts.views import InternalContactFieldsEndpoint
+
+        view = InternalContactFieldsEndpoint()
+        jwt_request = SimpleNamespace(jwt_payload={"email": "jwt@example.com"}, data={}, user=None)
+        self.assertEqual(view._get_request_email(jwt_request), "jwt@example.com")
+
+        body_request = SimpleNamespace(
+            jwt_payload={},
+            data={"user_email": "on-behalf@example.com"},
+            user=self.admin,
+        )
+        with patch(
+            "temba.api.v2.internals.contacts.views.CanCommunicateInternally.has_permission",
+            return_value=True,
+        ):
+            self.assertEqual(view._get_request_email(body_request), "on-behalf@example.com")
+
     @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.authentication_classes", [])
     @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.permission_classes", [])
     def test_project_not_found(self):
@@ -919,8 +1748,8 @@ class InternalContactFieldsEndpointTest(TembaTest):
     @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.permission_classes", [])
     def test_user_not_found(self):
         mock_user = MagicMock(spec=User)
-        mock_user.is_authenticated = False
-        mock_user.email = "mockuser@example.com"
+        mock_user.is_authenticated = True
+        mock_user.email = "unknown-user-not-in-db@example.com"
 
         with patch("rest_framework.request.Request.user", mock_user):
 
@@ -973,6 +1802,47 @@ class InternalContactFieldsEndpointTest(TembaTest):
 
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json(), {"label": "Nick Name", "value_type": "T"})
+
+    @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.authentication_classes", [])
+    @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.permission_classes", [])
+    @override_settings(INTERNAL_USER_EMAIL="internal-contact-fields@example.com")
+    def test_success_fallback_internal_user_when_no_actor_email(self):
+        User.objects.create_user("internal-contact-fields@example.com", "internal-contact-fields@example.com")
+        mock_user = MagicMock(spec=User)
+        mock_user.is_authenticated = True
+        mock_user.email = None
+
+        with patch("rest_framework.request.Request.user", mock_user):
+            url = "/api/v2/internals/contacts_fields"
+            body = {
+                "project": self.org.proj_uuid,
+                "label": "Internal Actor Field",
+                "value_type": "text",
+            }
+            response = self.client.post(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"label": "Internal Actor Field", "value_type": "T"})
+
+    @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.authentication_classes", [])
+    @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.permission_classes", [])
+    @override_settings(INTERNAL_USER_EMAIL="")
+    def test_user_email_not_provided_when_internal_unconfigured(self):
+        mock_user = MagicMock(spec=User)
+        mock_user.is_authenticated = True
+        mock_user.email = None
+
+        with patch("rest_framework.request.Request.user", mock_user):
+            url = "/api/v2/internals/contacts_fields"
+            body = {
+                "project": self.org.proj_uuid,
+                "label": "Nick Name",
+                "value_type": "text",
+            }
+            response = self.client.post(url, data=body, content_type="application/json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), {"error": "User email not provided"})
 
     @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.authentication_classes", [])
     @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.permission_classes", [])
@@ -1060,6 +1930,24 @@ class InternalContactFieldsEndpointJWTTest(PatchedJWTAuthMixin, TembaTest):
 
         self.assertEqual(response.status_code, 404)
         self.assertEqual(response.json(), {"channel": "channel not found"})
+        self._set_jwt_payload(project_uuid=str(self.org.proj_uuid), email=self.user.email)
+
+    @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.authentication_classes", [OptionalJWTAuthentication])
+    @patch(f"{CONTACT_FIELDS_ENDPOINT_PATH}.permission_classes", [])
+    @override_settings(INTERNAL_USER_EMAIL="jwt-internal-fallback@example.com")
+    def test_jwt_without_email_uses_internal_user(self):
+        User.objects.create_user("jwt-internal-fallback@example.com", "jwt-internal-fallback@example.com")
+        self._set_jwt_payload(project_uuid=str(self.org.proj_uuid))
+
+        body = {
+            "label": "From Internal JWT",
+            "value_type": "text",
+        }
+
+        response = self.client.post(self.url, data=body, content_type="application/json", **self.auth_headers)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"label": "From Internal JWT", "value_type": "T"})
         self._set_jwt_payload(project_uuid=str(self.org.proj_uuid), email=self.user.email)
 
 
@@ -1631,27 +2519,21 @@ class ContactsImportUploadViewTest(TembaTest):
 
 class ContactImportDeduplicationServiceTest(TembaTest):
     def test_process_empty_file_raises(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         upload = SimpleUploadedFile("import.csv", b"", content_type="text/csv")
         with self.assertRaises(ValidationError):
             ContactImportDeduplicationService.process(self.org, upload, upload.name)
 
     def test_process_empty_header_raises(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         upload = SimpleUploadedFile("import.csv", b"Name,,URN:whatsapp\n", content_type="text/csv")
         with self.assertRaises(ValidationError):
             ContactImportDeduplicationService.process(self.org, upload, upload.name)
 
     def test_process_header_only_no_records_raises(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         # headers present but no data rows should raise
         csv = ("UUID,URN:whatsapp,Name\n").encode("utf-8")
@@ -1662,9 +2544,7 @@ class ContactImportDeduplicationServiceTest(TembaTest):
 
     @override_settings(AWS_STORAGE_BUCKET_NAME=None)
     def test_process_duplicates_and_bucket_not_configured(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         # duplicate URN in second row
         csv = ("URN:whatsapp,Name\n" "123,Alice\n" "123,Bob\n").encode("utf-8")
@@ -1684,9 +2564,7 @@ class ContactImportDeduplicationServiceTest(TembaTest):
         self.assertEqual(dup_error, "AWS bucket not configured")
 
     def test_process_path_suffix_error_falls_back_to_csv(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         csv = ("URN:whatsapp\n" "123\n").encode("utf-8")
         upload = SimpleUploadedFile("weirdname", csv, content_type="text/plain")
@@ -1711,9 +2589,7 @@ class ContactImportDeduplicationServiceTest(TembaTest):
 class ContactImportDeduplicationServiceS3Test(TembaTest):
     def test_upload_to_s3_no_client(self):
         # Force _get_s3_client to return None
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         with patch(
             "temba.api.v2.internals.contacts.services.ContactImportDeduplicationService._get_s3_client",
@@ -1728,9 +2604,7 @@ class ContactImportDeduplicationServiceS3Test(TembaTest):
 
 class ContactImportDeduplicationServiceUUIDTest(TembaTest):
     def test_process_tracks_seen_uuids(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         # Build CSV with explicit UUID column and two unique rows
         csv = (
@@ -1752,9 +2626,7 @@ class ContactImportDeduplicationServiceUUIDTest(TembaTest):
         self.assertEqual(dup_count, 0)
 
     def test_process_marks_duplicate_uuid_as_duplicate(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
 
         # same UUID on two rows -> second one should be treated as duplicate
         csv = (
@@ -1776,9 +2648,7 @@ class ContactImportDeduplicationServiceUUIDTest(TembaTest):
 
 class ContactImportDeduplicationServiceMaxRecordsTest(TembaTest):
     def test_process_raises_when_exceed_max_records(self):
-        from temba.api.v2.internals.contacts.services import (
-            ContactImportDeduplicationService,
-        )
+        from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
         from temba.contacts.models import ContactImport as ContactImportModel
 
         old_max = ContactImportModel.MAX_RECORDS
@@ -1845,6 +2715,39 @@ class ContactsImportConfirmViewGetMoreTest(TembaTest):
         url = f"/api/v2/internals/contacts_import_confirm/{contact_import.id}/"
         resp = self.client.get(url)
         self.assertEqual(resp.status_code, 403)
+
+    @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
+    def test_get_forbidden_when_user_not_in_org(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import ContactsImportConfirmView
+
+        contact_import = self.create_contact_import("media/test_imports/simple.xlsx")
+        view = ContactsImportConfirmView()
+        raw = APIRequestFactory().get(f"/api/v2/internals/contacts_import_confirm/{contact_import.id}/")
+        request = view.initialize_request(raw)
+        request.user = self.non_org_user
+        response = view.get(request, import_id=contact_import.id)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data, {"error": "Forbidden."})
+
+    @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
+    def test_get_member_who_is_not_confirmer_is_forbidden(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import ContactsImportConfirmView
+
+        contact_import = self.create_contact_import("media/test_imports/simple.xlsx")
+        other = self.create_user("confirmer@example.com")
+        contact_import.modified_by = other
+        contact_import.save(update_fields=["modified_by"])
+        view = ContactsImportConfirmView()
+        raw = APIRequestFactory().get(f"/api/v2/internals/contacts_import_confirm/{contact_import.id}/")
+        request = view.initialize_request(raw)
+        request.user = self.admin
+        response = view.get(request, import_id=contact_import.id)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data, {"error": "Forbidden."})
 
     @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
     def test_get_group_serialization_includes_member_count(self):
@@ -1916,6 +2819,36 @@ class ContactImportPreviewServiceTest(TembaTest):
 
 class ContactsImportConfirmViewPostTest(TembaTest):
     @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
+    def test_post_rejects_attached_org_mismatch(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import ContactsImportConfirmView
+
+        contact_import = self.create_contact_import("media/test_imports/simple.xlsx")
+        view = ContactsImportConfirmView()
+        raw = APIRequestFactory().post(
+            f"/api/v2/internals/contacts_import_confirm/{contact_import.id}/",
+            {"project_uuid": str(uuid.uuid4())},
+            format="json",
+        )
+        request = view.initialize_request(raw)
+        request.org = self.org
+        response = view.post(request, import_id=contact_import.id)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.data, {"error": "Project mismatch"})
+
+    @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
+    def test_post_unknown_project_returns_404(self):
+        contact_import = self.create_contact_import("media/test_imports/simple.xlsx")
+        resp = self.client.post(
+            f"/api/v2/internals/contacts_import_confirm/{contact_import.id}/",
+            {"project_uuid": "00000000-0000-0000-0000-000000000000"},
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json(), {"error": "Project not found."})
+
+    @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
     def test_post_success_new_group_and_stamp_confirmer(self):
         from temba.api.v2.internals.contacts.views import ContactImportCRUDL
         from temba.contacts.models import ContactImport
@@ -1982,7 +2915,7 @@ class ContactsImportConfirmViewPostTest(TembaTest):
     @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
     def test_post_existing_group(self):
         from temba.api.v2.internals.contacts.views import ContactImportCRUDL
-        from temba.contacts.models import ContactImport, ContactGroup
+        from temba.contacts.models import ContactGroup, ContactImport
 
         contact_import = self.create_contact_import("media/test_imports/simple.xlsx")
         contact_import.mappings = [{"header": "Name", "mapping": {"type": "attribute", "name": "name"}}]
@@ -2177,6 +3110,7 @@ class ContactsImportConfirmViewEdgeCasesTest(TembaTest):
     def test_get_without_import_id_returns_400_direct(self):
         # call the view directly without URL kwargs to exercise the explicit 400 branch
         from rest_framework.test import APIRequestFactory
+
         from temba.api.v2.internals.contacts.views import ContactsImportConfirmView
 
         factory = APIRequestFactory()
@@ -2188,6 +3122,7 @@ class ContactsImportConfirmViewEdgeCasesTest(TembaTest):
     @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
     def test_post_missing_project_uuid_returns_400_direct(self):
         from rest_framework.test import APIRequestFactory
+
         from temba.api.v2.internals.contacts.views import ContactsImportConfirmView
 
         # use a valid import id but omit project_uuid in body
@@ -2206,6 +3141,7 @@ class ContactsImportConfirmViewEdgeCasesTest(TembaTest):
     @skip_authentication(endpoint_path=CONTACTS_IMPORT_CONFIRM_PATH)
     def test_post_missing_import_id_returns_400_direct(self):
         from rest_framework.test import APIRequestFactory
+
         from temba.api.v2.internals.contacts.views import ContactsImportConfirmView
 
         factory = APIRequestFactory()
@@ -2552,3 +3488,31 @@ class InternalContactGroupsViewAdditionalTests(TembaTest):
             )
         self.assertEqual(resp.status_code, 404)
         self.assertEqual(resp.json(), {"error": "User not found"})
+
+    @patch(
+        "temba.api.v2.internals.contacts.views.InternalContactGroupsView.authentication_classes",
+        [],
+    )
+    @patch(
+        "temba.api.v2.internals.contacts.views.InternalContactGroupsView.permission_classes",
+        [],
+    )
+    def test_post_rejects_broadcast_from_other_org(self):
+        from rest_framework.test import APIRequestFactory
+
+        from temba.api.v2.internals.contacts.views import InternalContactGroupsView
+
+        contact = self.create_contact("Alice", urns=["tel:+111"])
+        bcast = self.create_broadcast(self.admin, "hi", contacts=[contact])
+        view = InternalContactGroupsView()
+        raw = APIRequestFactory().post(
+            self.url,
+            {"name": "OtherOrgGroup", "broadcast_id": bcast.id, "status": "S"},
+            format="json",
+        )
+        request = view.initialize_request(raw)
+        request.org = self.org2
+        request.user = self.admin
+        response = view.post(request)
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.data, {"error": "Project or Broadcast not found"})

@@ -1,7 +1,10 @@
+from urllib.parse import urlparse
+
 from django import template
 from django.utils.safestring import mark_safe
 
 from temba.channels.models import ChannelEvent
+from temba.utils.s3 import parse_s3_url, presign_url, signable_buckets
 
 register = template.Library()
 
@@ -11,6 +14,8 @@ PLAYABLE_CONTENT_TYPES = {
     "audio/vnd.wav",
     "audio/ogg",
     "audio/mp3",
+    # Preview stores the browser type for MP3. The upload path is intentionally unchanged.
+    "audio/mpeg",
     "audio/mp4",
     "audio/m4a",
     "audio/x-m4a",
@@ -107,9 +112,13 @@ def render(parser, token):
 def attachment_button(attachment: str) -> dict:
     content_type, delim, url = attachment.partition(":")
 
-    # some OGG/OGA attachments may have wrong content type
-    if content_type == "application/octet-stream" and (url.endswith(".ogg") or url.endswith(".oga")):
+    # OGG/OGA and MP3/MPEG are sometimes stored as octet-stream. Classify them as the
+    # playable types this screen already uses. Preview stores browser audio/mpeg and that
+    # upload path is intentionally unchanged (it only rewrites m4a to audio/mp4).
+    if content_type == "application/octet-stream" and urlparse(url).path.endswith((".ogg", ".oga")):
         content_type = "audio/ogg"
+    elif content_type == "application/octet-stream" and urlparse(url).path.endswith((".mp3", ".mpeg")):
+        content_type = "audio/mp3"
 
     # parse the MIME content type
     if "/" in content_type:
@@ -129,14 +138,22 @@ def attachment_button(attachment: str) -> dict:
             "lat": lat,
             "lng": lng,
         }
+        download_url = None
+        is_external = False
     else:
         preview = (sub_type or category).upper()  # preview the sub type if it exists or category
+        location = parse_s3_url(url)
+        is_external = not location or location.bucket not in signable_buckets()
+        download_url = presign_url(url, response_content_disposition="attachment")
+        url = presign_url(url)
 
     return {
         "content_type": content_type,
         "category": category,
         "preview": preview,
         "url": url,
+        "download_url": download_url,
+        "is_external": is_external,
         "is_playable": content_type in PLAYABLE_CONTENT_TYPES,
     }
 

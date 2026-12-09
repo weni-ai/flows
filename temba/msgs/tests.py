@@ -1,3 +1,5 @@
+import importlib
+import inspect
 from datetime import datetime, timedelta
 from decimal import Decimal
 from unittest.mock import PropertyMock, patch
@@ -6,6 +8,8 @@ import pytz
 from openpyxl import load_workbook
 
 from django.conf import settings
+from django.db import migrations
+from django.db.models import Q
 from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
@@ -831,7 +835,7 @@ class MsgTest(TembaTest):
         old_modified_on = blocking_export.modified_on
 
         response = self.client.post(reverse("msgs.msg_export") + "?l=I", {"export_all": 1}, follow=True)
-        self.assertContains(response, "already an export in progress")
+        self.assertContains(response, "An export is already in progress")
 
         # perform the export manually, assert how many queries
         with self.mockReadOnly():
@@ -1307,6 +1311,39 @@ class MsgTest(TembaTest):
         self.assertEqual(302, response.status_code)
         self.assertEqual("/msg/inbox/", response.url)
 
+        owned = self.create_outgoing_msg(self.joe, "owned conversation", status=Msg.STATUS_FAILED)
+        owned.failed_reason = Msg.FAILED_OTHER_OWNER
+        owned.save(update_fields=("failed_reason",))
+
+        owned_export = ExportMessagesTask.create(self.org, self.admin, system_label=SystemLabel.TYPE_FAILED)
+        with self.mockReadOnly(assert_models={Msg}):
+            owned_export.perform()
+
+        filename = "%s/test_orgs/%d/message_exports/%s.xlsx" % (settings.MEDIA_ROOT, self.org.id, owned_export.uuid)
+        sheet = load_workbook(filename=filename).worksheets[0]
+        header = [cell.value for cell in next(sheet.iter_rows(min_row=1, max_row=1))]
+        self.assertEqual(
+            [
+                "Date",
+                "Contact UUID",
+                "Name",
+                "URN",
+                "URN Type",
+                "Direction",
+                "Text",
+                "Attachments",
+                "Status",
+                "Channel",
+                "Labels",
+            ],
+            header,
+        )
+        self.assertNotIn("failed_reason", header)
+
+        owned_rows = [row for row in sheet.iter_rows(min_row=2, values_only=True) if row[6] == "owned conversation"]
+        self.assertEqual(1, len(owned_rows))
+        self.assertEqual("failed", owned_rows[0][8])
+
     def test_big_ids(self):
         # create an incoming message with big id
         msg = Msg.objects.create(
@@ -1325,6 +1362,64 @@ class MsgTest(TembaTest):
         ChannelLog.objects.create(id=3_000_000_000, channel=msg.channel, msg=msg, is_error=True, description="Boom")
         spam = Label.get_or_create(self.org, self.admin, "Spam")
         msg.labels.add(spam)
+
+    def test_failed_reason_codes_persist(self):
+        contact = self.create_contact("Reason Codes", phone="+250788000221")
+        stored = {None: None}
+        for reason in ("S", "L", "E", "O", "D", "H"):
+            msg = self.create_outgoing_msg(contact, f"reason {reason}", status="F")
+            msg.failed_reason = reason
+            msg.save(update_fields=("failed_reason",))
+            stored[reason] = msg
+
+        empty = self.create_outgoing_msg(contact, "reason empty", status="F")
+        stored[None] = empty
+
+        for reason, msg in stored.items():
+            msg.refresh_from_db()
+            self.assertEqual(reason, msg.failed_reason)
+
+        migration = importlib.import_module("temba.msgs.migrations.0180_alter_msg_failed_reason")
+        self.assertEqual(1, len(migration.Migration.operations))
+        operation = migration.Migration.operations[0]
+        self.assertIsInstance(operation, migrations.AlterField)
+        self.assertEqual("msg", operation.model_name)
+        self.assertEqual("failed_reason", operation.name)
+        self.assertTrue(operation.field.null)
+        self.assertEqual(1, operation.field.max_length)
+        self.assertFalse(any(isinstance(op, migrations.AddConstraint) for op in migration.Migration.operations))
+        self.assertNotIn("CheckConstraint", inspect.getsource(migration))
+
+    def test_fail_old_messages_keeps_other_owner(self):
+        contact = self.create_contact("Old Messages", phone="+250788000222")
+        week_ago = timezone.now() - timedelta(days=8)
+        owned = self.create_outgoing_msg(contact, "owned old", status="F", created_on=week_ago)
+        owned.failed_reason = Msg.FAILED_OTHER_OWNER
+        owned.save(update_fields=("failed_reason",))
+
+        queued = self.create_outgoing_msg(contact, "queued old", status="Q", created_on=week_ago)
+        next_try = timezone.now() + timedelta(hours=1)
+        recent = timezone.now() - timedelta(days=1)
+        errored = self.create_outgoing_msg(
+            contact, "still retrying", status="E", created_on=recent, next_attempt=next_try
+        )
+
+        Msg.fail_old_messages()
+
+        owned.refresh_from_db()
+        self.assertEqual(Msg.STATUS_FAILED, owned.status)
+        self.assertEqual(Msg.FAILED_OTHER_OWNER, owned.failed_reason)
+
+        queued.refresh_from_db()
+        self.assertEqual(Msg.STATUS_FAILED, queued.status)
+        self.assertEqual(Msg.FAILED_TOO_OLD, queued.failed_reason)
+
+        errored.refresh_from_db()
+        self.assertEqual(Msg.STATUS_ERRORED, errored.status)
+        self.assertEqual(next_try, errored.next_attempt)
+
+        index = next(item for item in Msg._meta.indexes if item.name == "msgs_next_attempt_out_errored")
+        self.assertEqual(Q(direction="O", status="E", next_attempt__isnull=False), index.condition)
 
 
 class MsgCRUDLTest(TembaTest, CRUDLTestMixin):
@@ -1597,6 +1692,46 @@ class MsgCRUDLTest(TembaTest, CRUDLTestMixin):
 
         response = self.client.get(failed_url)
         self.assertNotIn("resend", response.context["actions"])
+
+        self.org.is_suspended = False
+        self.org.save(update_fields=("is_suspended",))
+
+        owned = self.create_outgoing_msg(contact1, "owned by other service", status="F")
+        owned.failed_reason = Msg.FAILED_OTHER_OWNER
+        owned.save(update_fields=("failed_reason",))
+
+        older = {}
+        for reason in ("S", "L", "E", "O", "D"):
+            msg = self.create_outgoing_msg(contact1, f"older reason {reason}", status="F")
+            msg.failed_reason = reason
+            msg.save(update_fields=("failed_reason",))
+            older[reason] = msg
+
+        empty = self.create_outgoing_msg(contact1, "empty reason", status="F")
+
+        response = self.client.get(failed_url)
+        self.assertContains(response, "owned by other service")
+        self.assertEqual(1, response.content.decode().count("Another service has the conversation"))
+        for reason in ("S", "L", "E", "O", "D"):
+            self.assertContains(response, f"older reason {reason}")
+
+        mock_msg_resend.reset_mock()
+        self.client.post(failed_url, {"action": "resend", "objects": [owned.id]})
+        mock_msg_resend.assert_not_called()
+        owned.refresh_from_db()
+        self.assertEqual(Msg.STATUS_FAILED, owned.status)
+        self.assertEqual(Msg.FAILED_OTHER_OWNER, owned.failed_reason)
+
+        mock_msg_resend.reset_mock()
+        selected = [owned.id, empty.id] + [older[reason].id for reason in ("S", "L", "E", "O", "D")]
+        self.client.post(failed_url, {"action": "resend", "objects": selected})
+        mock_msg_resend.assert_called_once()
+        called_org, called_ids = mock_msg_resend.call_args[0]
+        self.assertEqual(self.org.id, called_org)
+        self.assertCountEqual(called_ids, [empty.id] + [older[reason].id for reason in ("S", "L", "E", "O", "D")])
+        owned.refresh_from_db()
+        self.assertEqual(Msg.STATUS_FAILED, owned.status)
+        self.assertEqual(Msg.FAILED_OTHER_OWNER, owned.failed_reason)
 
     def test_filter(self):
         joe = self.create_contact("Joe Blow", phone="+250788000001")
@@ -2039,7 +2174,7 @@ class BroadcastCRUDLTest(TembaTest, CRUDLTestMixin):
         response = self.client.post(
             send_url, {"text": "Broken", "omnibox": omnibox_serialize(self.org, [], [], json_encode=True)}
         )
-        self.assertFormError(response, "form", "omnibox", "At least one recipient is required.")
+        self.assertFormError(response, "form", "omnibox", "At least one recipient is required")
 
         # try to submit with an invalid URN
         response = self.client.post(
@@ -2049,14 +2184,14 @@ class BroadcastCRUDLTest(TembaTest, CRUDLTestMixin):
                 "omnibox": omnibox_serialize(self.org, [], [], raw_urns=["tel:$$$$$$"], json_encode=True),
             },
         )
-        self.assertFormError(response, "form", "omnibox", "'tel:$$$$$$' is not a valid URN.")
+        self.assertFormError(response, "form", "omnibox", "'tel:$$$$$$' isn't a valid URN")
 
         # if we release our send channel we also can't start send
         self.channel.release(self.admin)
 
         response = self.requestView(send_url, self.admin)
         self.assertContains(
-            response, 'To get started you need to <a href="/channels/channel/claim/">add a channel</a>'
+            response, 'To get started, <a href="/channels/channel/claim/">add a channel</a> to your workspace'
         )
         self.assertNotContains(response, "Send")
 
@@ -2456,8 +2591,7 @@ class LabelCRUDLTest(TembaTest, CRUDLTestMixin):
                 response,
                 "form",
                 "name",
-                "This workspace has 2 labels and the limit is 2. "
-                "You must delete existing ones before you can create new ones.",
+                "This workspace has 2 labels and the limit is 2. Delete existing ones before creating new ones.",
             )
 
     def test_delete(self):
@@ -2467,7 +2601,7 @@ class LabelCRUDLTest(TembaTest, CRUDLTestMixin):
 
         # fetch delete modal
         response = self.assertDeleteFetch(delete_url, allow_editors=True)
-        self.assertContains(response, "You are about to delete")
+        self.assertContains(response, "You're about to delete")
 
         # submit to delete it
         response = self.assertDeleteSubmit(delete_url, object_deactivated=label, success_status=200)
@@ -2501,7 +2635,7 @@ class LabelCRUDLTest(TembaTest, CRUDLTestMixin):
 
         # fetch delete modal - which will tell us we can't delete this as it is not empty
         response = self.assertDeleteFetch(delete_url, allow_editors=True)
-        self.assertContains(response, "cannot be deleted as it still contains labels")
+        self.assertContains(response, "be deleted as it still contains labels")
 
         # remove label...
         label1.release(self.admin)
@@ -2518,7 +2652,7 @@ class LabelCRUDLTest(TembaTest, CRUDLTestMixin):
         Label.get_or_create(self.org, self.user, "Spam", folder=folder)
 
         response = self.assertDeleteSubmit(delete_url, object_unchanged=folder, success_status=200)
-        self.assertContains(response, "cannot be deleted as it still contains labels")
+        self.assertContains(response, "be deleted as it still contains labels")
 
     def test_list(self):
         folder = Label.get_or_create_folder(self.org, self.user, "Folder")
@@ -2877,6 +3011,149 @@ class BroadcastStatisticsTest(TembaTest):
         self.assertEqual(rate, 0)
 
 
+class BroadcastStatisticsTriggerTest(TembaTest):
+    def setUp(self):
+        super().setUp()
+        self.joe = self.create_contact("Joe Blow", phone="123")
+        self.group = self.create_group("Group", contacts=[self.joe])
+        ContactGroupCount.populate_for_group(self.group)
+
+        with patch(
+            "temba.msgs.models.get_template_price_and_currency_from_api", return_value=(Decimal("0.50"), "USD")
+        ):
+            self.broadcast = Broadcast.create(
+                self.org,
+                self.user,
+                "Trigger test",
+                groups=[self.group],
+                is_bulk_send=True,
+            )
+
+        self.stats = BroadcastStatistics.objects.get(broadcast=self.broadcast)
+        self.stats.refresh_from_db()
+
+    def _create_broadcast_msg(self, status=Msg.STATUS_QUEUED):
+        return self._create_msg(
+            self.joe,
+            "hello",
+            Msg.DIRECTION_OUT,
+            self.channel,
+            Msg.TYPE_INBOX,
+            (),
+            status,
+            None,
+            None,
+            broadcast=self.broadcast,
+        )
+
+    def _advance(self, msg, new_status):
+        msg.status = new_status
+        update_fields = ["status"]
+        if new_status in (Msg.STATUS_WIRED, Msg.STATUS_SENT, Msg.STATUS_DELIVERED):
+            if not msg.sent_on:
+                msg.sent_on = timezone.now()
+            update_fields.append("sent_on")
+        msg.save(update_fields=update_fields)
+        self.stats.refresh_from_db()
+
+    def _assert_stats(self, *, processed=0, sent=0, delivered=0, read=0, failed=0):
+        self.assertEqual(self.stats.processed, processed)
+        self.assertEqual(self.stats.sent, sent)
+        self.assertEqual(self.stats.delivered, delivered)
+        self.assertEqual(self.stats.read, read)
+        self.assertEqual(self.stats.failed, failed)
+
+    def test_normal_status_progression(self):
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_WIRED)
+        self._assert_stats(processed=1)
+
+        self._advance(msg, Msg.STATUS_SENT)
+        self._assert_stats(processed=1, sent=1)
+
+        self._advance(msg, Msg.STATUS_DELIVERED)
+        self._assert_stats(processed=1, sent=1, delivered=1)
+
+        self._advance(msg, Msg.STATUS_READ)
+        self._assert_stats(processed=1, sent=1, delivered=1, read=1)
+
+    def test_out_of_order_delivered_sent_delivered_does_not_double_count(self):
+        """Regression: W -> D -> S -> D must stay at 1/1/1 (not 2/2)."""
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_WIRED)
+        self._advance(msg, Msg.STATUS_DELIVERED)
+        self._advance(msg, Msg.STATUS_SENT)
+        self._advance(msg, Msg.STATUS_DELIVERED)
+
+        self._assert_stats(processed=1, sent=1, delivered=1)
+        msg.refresh_from_db()
+        self.assertEqual(msg.status, Msg.STATUS_DELIVERED)
+
+    def test_status_regression_to_sent_is_ignored(self):
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_WIRED)
+        self._advance(msg, Msg.STATUS_SENT)
+        self._advance(msg, Msg.STATUS_DELIVERED)
+        self._advance(msg, Msg.STATUS_SENT)
+
+        self._assert_stats(processed=1, sent=1, delivered=1)
+        msg.refresh_from_db()
+        self.assertEqual(msg.status, Msg.STATUS_DELIVERED)
+
+    def test_skip_path_q_to_delivered(self):
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_DELIVERED)
+
+        self._assert_stats(processed=1, sent=1, delivered=1)
+
+    def test_skip_path_q_to_read(self):
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_READ)
+
+        self._assert_stats(processed=1, sent=1, delivered=1, read=1)
+
+    def test_read_not_double_counted_on_repeated_updates_to_v(self):
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_WIRED)
+        self._advance(msg, Msg.STATUS_SENT)
+        self._advance(msg, Msg.STATUS_DELIVERED)
+        self._advance(msg, Msg.STATUS_READ)
+        self._advance(msg, Msg.STATUS_READ)
+
+        self._assert_stats(processed=1, sent=1, delivered=1, read=1)
+
+    def test_cost_incremented_once_on_first_sent(self):
+        msg = self._create_broadcast_msg()
+
+        self._advance(msg, Msg.STATUS_WIRED)
+        self._advance(msg, Msg.STATUS_SENT)
+        self.stats.refresh_from_db()
+        self.assertEqual(self.stats.cost, Decimal("0.50"))
+
+        self._advance(msg, Msg.STATUS_DELIVERED)
+        self._advance(msg, Msg.STATUS_SENT)
+        self.stats.refresh_from_db()
+        self.assertEqual(self.stats.cost, Decimal("0.50"))
+
+    def test_multiple_messages_aggregate_correctly(self):
+        msg_a = self._create_broadcast_msg()
+        msg_b = self._create_broadcast_msg()
+
+        for msg in (msg_a, msg_b):
+            self._advance(msg, Msg.STATUS_WIRED)
+            self._advance(msg, Msg.STATUS_DELIVERED)
+            self._advance(msg, Msg.STATUS_SENT)
+            self._advance(msg, Msg.STATUS_DELIVERED)
+
+        self._assert_stats(processed=2, sent=2, delivered=2)
+
+
 class BroadcastCreateWithGroupsTest(TembaTest):
     def setUp(self):
         super().setUp()
@@ -3036,3 +3313,13 @@ class MsgTasksTest(TembaTest):
         self.assertEqual(Msg.objects.get(id=m_s.id).status, Msg.STATUS_SENT)
         self.assertEqual(Msg.objects.get(id=m_in.id).status, Msg.STATUS_HANDLED)
         self.assertEqual(Msg.objects.get(id=m_other.id).status, Msg.STATUS_PENDING)
+
+        owned = self.create_outgoing_msg(contact, "already owned", channel=self.channel, status=Msg.STATUS_FAILED)
+        owned.failed_reason = Msg.FAILED_OTHER_OWNER
+        owned.save(update_fields=("failed_reason",))
+
+        fail_channel_outgoing_messages(self.channel.id)
+
+        owned.refresh_from_db()
+        self.assertEqual(Msg.STATUS_FAILED, owned.status)
+        self.assertEqual(Msg.FAILED_OTHER_OWNER, owned.failed_reason)

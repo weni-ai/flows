@@ -1,46 +1,72 @@
 import base64
+import hashlib
 import time
 import uuid
 from collections import OrderedDict
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import quote_plus
 
 import iso8601
 import pytz
+from boto3.exceptions import S3UploadFailedError
+from botocore.exceptions import ClientError, ConnectTimeoutError, ReadTimeoutError
+from redis.exceptions import ConnectionError as RedisConnectionError, TimeoutError as RedisTimeoutError
 from rest_framework import serializers
-from rest_framework.test import APIClient
+from rest_framework.exceptions import ParseError
+from rest_framework.request import Request
+from rest_framework.test import APIClient, APIRequestFactory
+from weni_commons.auth import SessionContext, SessionUser
 
 from django.conf import settings
-from django.contrib.auth.models import Group, User
+from django.contrib.auth.models import AnonymousUser, Group, Permission, User
 from django.contrib.gis.geos import GEOSGeometry
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import Client, override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 
-from temba.api.models import APIToken, Resthook, WebHookEvent
+from temba.api.auth.jwt import OptionalJWTAuthentication
+from temba.api.models import APIPermission, APIToken, Resthook, WebHookEvent
+from temba.api.support import InvalidQueryError, temba_exception_handler
+from temba.api.v2.broadcast_media import (
+    MAX_BROADCAST_MULTIPART_BYTES,
+    MEDIA_STORAGE_UNAVAILABLE_MESSAGE,
+    MULTIPART_OVERHEAD_BYTES,
+    BroadcastMultiPartParser,
+    MediaStorageUnavailable,
+)
 from temba.api.v2.views import (
     ContactsTemplatesEndpoint,
+    ContactsTemplatesEndpointNew,
+    EventsEndpoint,
+    EventsGroupByCountEndpoint,
     ExternalServicesEndpoint,
     FilterTemplatesEndpoint,
     FilterTemplatesEndpointNew,
     FlowsLabelsEndpoint,
     ProductsEndpoint,
     TemplatesEndpoint,
+    WhatsappBroadcastsEndpoint,
     WhatsappFlowsEndpoint,
 )
+from temba.api.v2.views_base import BaseAPIView
 from temba.archives.models import Archive
 from temba.campaigns.models import Campaign, CampaignEvent
-from temba.channels.models import Channel, ChannelEvent
+from temba.channels.models import Channel, ChannelEvent, ChannelLog
 from temba.channels.types.whatsapp.type import (
     CONFIG_FB_ACCESS_TOKEN,
     CONFIG_FB_BUSINESS_ID,
     CONFIG_FB_NAMESPACE,
     CONFIG_FB_TEMPLATE_LIST_DOMAIN,
 )
+from temba.channels.usecases.message_error_logs import failed_reason_for_api
 from temba.classifiers.models import Classifier
 from temba.classifiers.types.luis import LuisType
 from temba.classifiers.types.wit import WitType
@@ -49,46 +75,60 @@ from temba.externals.models import ExternalService
 from temba.flows.models import Flow, FlowLabel, FlowRun, FlowStart
 from temba.globals.models import Global
 from temba.locations.models import AdminBoundary, BoundaryAlias
-from temba.msgs.models import Broadcast, Label, Msg
+from temba.msgs.models import Broadcast, Label, ManagedTriggerGroup, Msg
+from temba.msgs.usecases.broadcast_media import (
+    ALLOWED_BROADCAST_MEDIA,
+    BROADCAST_MEDIA_DEDUP_TTL_SECONDS,
+    MAX_AUDIO_BYTES,
+    MAX_BROADCAST_FILES,
+    MAX_BROADCAST_FILES_TOTAL_BYTES,
+    MAX_DOCUMENT_BYTES,
+    MAX_IMAGE_BYTES,
+    MAX_STICKER_BYTES,
+    MAX_VIDEO_BYTES,
+    AllowedMedia,
+    _dedup_redis,
+)
 from temba.orgs.models import Org
 from temba.templates.models import Template, TemplateTranslation
 from temba.tests import AnonymousOrg, TembaTest, matchers, mock_mailroom
 from temba.tests.engine import MockSessionWriter
+from temba.tests.media import audio_only_mp4_bytes, capture_sentry_events, read_test_media
+from temba.tests.s3 import S3_SIGNING_SETTINGS
 from temba.tickets.models import Ticket, Ticketer, Topic
 from temba.tickets.types.mailgun import MailgunType
 from temba.tickets.types.zendesk import ZendeskType
 from temba.triggers.models import Trigger
 from temba.utils import json
+from temba.utils.s3 import private_file_storage
 from temba.wpp_flows.models import WhatsappFlow
 from temba.wpp_products.models import Catalog, Product
 
-from . import fields
-from .serializers import ExternalServicesReadSerializer, ProductReadSerializer, format_datetime, normalize_extra
+from . import fields, serializers as api_serializers
+from .serializers import (
+    ContactReadSerializer,
+    ExternalServicesReadSerializer,
+    ProductReadSerializer,
+    WhatsappBroadcastWriteSerializer,
+    format_datetime,
+    normalize_extra,
+)
 
 NUM_BASE_REQUEST_QUERIES = 6  # number of db queries required for any API request
 
+GIF_BYTES = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
 
-class APITest(TembaTest):
-    def setUp(self):
-        super().setUp()
 
-        self.joe = self.create_contact("Joe Blow", phone="0788123123")
-        self.frank = self.create_contact("Frank", urns=["twitter:franky"])
+def _nested_custom_data(depth):
+    root = {}
+    current = root
+    for _ in range(depth - 1):
+        current["x"] = {}
+        current = current["x"]
+    return root
 
-        self.twitter = self.create_channel("TT", "Twitter Channel", "billy_bob")
 
-        self.hans = self.create_contact("Hans Gruber", phone="+4921551511", org=self.org2)
-
-        self.org2channel = self.create_channel("A", "Org2Channel", "123456", country="RW", org=self.org2)
-
-        # this is needed to prevent REST framework from rolling back transaction created around each unit test
-        connection.settings_dict["ATOMIC_REQUESTS"] = False
-
-    def tearDown(self):
-        super().tearDown()
-
-        connection.settings_dict["ATOMIC_REQUESTS"] = True
-
+class APIJSONMixin:
     def fetchHTML(self, url, query=None):
         if query:
             url += "?" + query
@@ -124,6 +164,28 @@ class APITest(TembaTest):
             url = url + "?" + query
 
         return self.client.delete(url, content_type="application/json", HTTP_X_FORWARDED_HTTPS="https")
+
+
+class APITest(APIJSONMixin, TembaTest):
+    def setUp(self):
+        super().setUp()
+
+        self.joe = self.create_contact("Joe Blow", phone="0788123123")
+        self.frank = self.create_contact("Frank", urns=["twitter:franky"])
+
+        self.twitter = self.create_channel("TT", "Twitter Channel", "billy_bob")
+
+        self.hans = self.create_contact("Hans Gruber", phone="+4921551511", org=self.org2)
+
+        self.org2channel = self.create_channel("A", "Org2Channel", "123456", country="RW", org=self.org2)
+
+        # this is needed to prevent REST framework from rolling back transaction created around each unit test
+        connection.settings_dict["ATOMIC_REQUESTS"] = False
+
+    def tearDown(self):
+        super().tearDown()
+
+        connection.settings_dict["ATOMIC_REQUESTS"] = True
 
     def assertEndpointAccess(self, url, query=None, fetch_returns=200):
         self.client.logout()
@@ -166,6 +228,28 @@ class APITest(TembaTest):
     def assertResultsByUUID(self, response, expected):
         self.assertEqual(response.status_code, 200)
         self.assertEqual([r["uuid"] for r in response.json()["results"]], [o.uuid for o in expected])
+
+    def assertFlowReadResponse(self, actual, flow, *, flow_type, archived, labels, expires, runs, results):
+        flow.refresh_from_db()
+        self.assertEqual(actual["uuid"], str(flow.uuid))
+        self.assertEqual(actual["name"], flow.name)
+        self.assertEqual(actual["type"], flow_type)
+        self.assertEqual(actual["archived"], archived)
+        self.assertEqual(actual["labels"], labels)
+        self.assertEqual(actual["expires"], expires)
+        self.assertEqual(actual["runs"], runs)
+        self.assertEqual(actual["parent_refs"], [])
+        self.assertEqual(actual["created_on"], format_datetime(flow.created_on))
+        self.assertEqual(actual["modified_on"], format_datetime(flow.modified_on))
+
+        self.assertEqual(len(actual["results"]), len(results))
+        for actual_result, expected_result in zip(actual["results"], results):
+            self.assertEqual(actual_result["key"], expected_result["key"])
+            self.assertEqual(actual_result["name"], expected_result["name"])
+            self.assertEqual(actual_result["categories"], expected_result["categories"])
+            self.assertTrue(actual_result["node_uuids"])
+            for node_uuid in actual_result["node_uuids"]:
+                self.assertRegex(node_uuid, matchers.UUID4_REGEX.pattern)
 
     def assertResponseError(self, response, field, expected_message, status_code=400):
         self.assertEqual(response.status_code, status_code)
@@ -225,6 +309,11 @@ class APITest(TembaTest):
 
         self.assertEqual(field.to_internal_value([1, 2, 3]), [1, 2, 3])
         self.assertRaises(serializers.ValidationError, field.to_internal_value, list(range(101)))  # too long
+
+        # custom max_items raises only above the configured limit
+        field = fields.LimitedListField(child=serializers.IntegerField(), source="test", max_items=1000)
+        self.assertEqual(len(field.to_internal_value(list(range(1000)))), 1000)
+        self.assertRaises(serializers.ValidationError, field.to_internal_value, list(range(1001)))
 
         field = fields.CampaignField(source="test")
         field._context = {"org": self.org}
@@ -310,6 +399,13 @@ class APITest(TembaTest):
                 "tel:+1-800-123-4567": "tel:+18001234567",
                 "tel:0788 123 123": "tel:+250788123123",  # using org country
                 "tel:(078) 812-3123": "tel:+250788123123",
+                "+250788123123": "whatsapp:250788123123",  # bare phone defaults to whatsapp
+                "0788 123 123": "whatsapp:250788123123",  # whatsapp phone paths are tel-normalized without +
+                "whatsapp:6831234": serializers.ValidationError,  # too few digits
+                "whatsapp:BR.35029025746744354": "whatsapp:BR.35029025746744354",
+                "whatsapp:US.ENT.11815799212886844830": "whatsapp:US.ENT.11815799212886844830",
+                "whatsapp:BR35029025746744354": serializers.ValidationError,  # malformed whatsapp BSUID path
+                "BR.35029025746744354": serializers.ValidationError,  # BSUID requires explicit scheme
                 "12345": serializers.ValidationError,  # un-parseable
                 "tel:800-123-4567": serializers.ValidationError,  # no country code
                 18_001_234_567: serializers.ValidationError,  # non-string
@@ -371,7 +467,7 @@ class APITest(TembaTest):
             serializers.ValidationError, field.to_internal_value, {"eng": "HelloHello1"}
         )  # base lang not provided
 
-    @override_settings(FLOW_START_PARAMS_SIZE=4)
+    @override_settings(FLOW_START_PARAMS_SIZE=4, FLOW_START_PARAM_VALUE_SIZE=640)
     def test_normalize_extra(self):
         self.assertEqual(OrderedDict(), normalize_extra({}))
         self.assertEqual(
@@ -387,6 +483,12 @@ class APITest(TembaTest):
             normalize_extra({"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}),
         )
         self.assertEqual(OrderedDict([("a", "x" * 640)]), normalize_extra({"a": "x" * 641}))
+
+    def test_normalize_extra_param_value_size_default(self):
+        size = settings.FLOW_START_PARAM_VALUE_SIZE
+        self.assertEqual(4096, size)
+        self.assertEqual(OrderedDict([("a", "x" * size)]), normalize_extra({"a": "x" * size}))
+        self.assertEqual(OrderedDict([("a", "x" * size)]), normalize_extra({"a": "x" * (size + 1)}))
 
     def test_authentication(self):
         def request(endpoint, **headers):
@@ -486,6 +588,26 @@ class APITest(TembaTest):
         response = request_by_basic_auth(contacts_url, self.admin.username, token2.key)
         self.assertResponseError(response, None, "Invalid token or email", status_code=403)
 
+    @override_settings(JWT_PUBLIC_KEY="fake-public-key")
+    @patch("temba.api.auth.jwt.jwt.decode")
+    def test_optional_jwt_auth_sets_payload(self, mock_decode):
+        factory = APIRequestFactory()
+        request = factory.get("/api/v2/fields.json", HTTP_AUTHORIZATION="Bearer good.token")
+        payload = {"project_uuid": "proj-123", "channel_uuid": "chan-456", "role": "viewer"}
+        mock_decode.return_value = payload
+
+        auth = OptionalJWTAuthentication()
+        result = auth.authenticate(request)
+
+        self.assertIsNotNone(result)
+        user, token = result
+        self.assertIsInstance(user, AnonymousUser)
+        self.assertIsNone(token)
+        self.assertEqual(request.jwt_payload, payload)
+        self.assertEqual(request.project_uuid, "proj-123")
+        self.assertEqual(request.channel_uuid, "chan-456")
+        self.assertTrue(mock_decode.called)
+
     @override_settings(SECURE_PROXY_SSL_HEADER=("HTTP_X_FORWARDED_HTTPS", "https"))
     def test_root(self):
         url = reverse("api.v2")
@@ -519,6 +641,525 @@ class APITest(TembaTest):
         response = self.fetchJSON(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["runs"], "https://testserver:80/api/v2/runs")  # endpoints are listed
+
+    def test_base_api_view_org_resolution(self):
+        class DummyView(BaseAPIView):
+            model = Contact
+            serializer_class = ContactReadSerializer
+            authentication_classes = ()
+
+        def make_request(query=None, user=None):
+            factory = APIRequestFactory()
+            django_request = factory.get("/api/v2/contacts.json", data=query or {})
+            view = DummyView()
+            view.format_kwarg = None
+            request = view.initialize_request(django_request)
+            request.user = user or SimpleNamespace()
+            view.request = request
+            return view, request
+
+        # set org from project uuid (query param)
+        view, request = make_request(query={"project": str(self.org.proj_uuid)})
+        view.set_org_from_request(request)
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user.get_org(), self.org)
+
+        # set org from channel uuid (query param)
+        channel = self.create_channel("TT", "Test Channel", "11111")
+        view, request = make_request(query={"channel": str(channel.uuid)})
+        view.set_org_from_request(request)
+        self.assertEqual(request._org, channel.org)
+
+        # invalid channel uuid raises
+        view, request = make_request(query={"channel": "not-a-uuid"})
+        with self.assertRaises(InvalidQueryError):
+            view.set_org_from_request(request)
+
+        # invalid channel (valid UUID but not found) raises
+        view, request = make_request(query={"channel": str(uuid.uuid4())})
+        with self.assertRaises(InvalidQueryError):
+            view.set_org_from_request(request)
+
+        # user with set_org gets it called
+        user_with_set_org = SimpleNamespace(set_org=Mock())
+        view, request = make_request(query={"project": str(self.org.proj_uuid)}, user=user_with_set_org)
+        view.set_org_from_request(request)
+        user_with_set_org.set_org.assert_called_once_with(self.org)
+
+        # user without set_org gets get_org attached
+        view, request = make_request(query={"project": str(self.org.proj_uuid)}, user=SimpleNamespace())
+        view.set_org_from_request(request)
+        self.assertTrue(hasattr(request.user, "get_org"))
+        self.assertEqual(request.user.get_org(), self.org)
+
+        # user is None is handled safely
+        view, request = make_request(query={"project": str(self.org.proj_uuid)}, user=None)
+        view.set_org_from_request(request)
+        self.assertEqual(request._org, self.org)
+
+        # invalid project uuid raises
+        view, request = make_request(query={"project": "not-a-project"})
+        with self.assertRaises(InvalidQueryError):
+            view.set_org_from_request(request)
+
+        # perform_authentication uses set_org_from_request
+        view, request = make_request(query={"project": str(self.org.proj_uuid)})
+        view.perform_authentication(request)
+        self.assertEqual(request._org, self.org)
+
+        # get_org prefers request._org and caches user org when possible
+        view, request = make_request(user=SimpleNamespace(get_org=lambda: self.org2))
+        request._org = self.org
+        self.assertEqual(view.get_org(), self.org)
+
+        view, request = make_request(user=SimpleNamespace(get_org=lambda: self.org))
+        self.assertEqual(view.get_org(), self.org)
+        self.assertEqual(request._org, self.org)
+
+        view, request = make_request()
+        self.assertIsNone(view.get_org())
+
+        # derive_queryset filters by org and errors without org
+        contact1 = self.create_contact("Org1", org=self.org)
+        self.create_contact("Org2", org=self.org2)
+        view, request = make_request()
+        request._org = self.org
+        qs = view.derive_queryset()
+        self.assertIn(contact1, qs)
+        self.assertTrue(all(c.org_id == self.org.id for c in qs))
+
+        view, request = make_request()
+        with self.assertRaises(InvalidQueryError):
+            view.derive_queryset()
+
+        # get_serializer_context uses resolved org
+        view, request = make_request()
+        request._org = self.org
+        context = view.get_serializer_context()
+        self.assertEqual(context["org"], self.org)
+
+        # normalize_urn requires org and rejects anonymous org
+        view, request = make_request()
+        with self.assertRaises(InvalidQueryError):
+            view.normalize_urn("tel:+250788123123")
+
+        view, request = make_request()
+        request._org = self.org
+        self.assertTrue(view.normalize_urn("tel:+250788123123").startswith("tel:"))
+
+        view, request = make_request()
+        request._org = self.org
+        with AnonymousOrg(self.org):
+            with self.assertRaises(InvalidQueryError):
+                view.normalize_urn("tel:+250788123123")
+
+    def test_resolve_jwt_user_with_project_uuid_and_internal_email(self):
+        """_resolve_jwt_user resolves org via project_uuid and user via INTERNAL_USER_EMAIL."""
+        internal_user = User.objects.create_user("internal@system.local", "internal@system.local")
+
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"project_uuid": str(self.org.proj_uuid)}
+        request.project_uuid = str(self.org.proj_uuid)
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL="internal@system.local"):
+            view._resolve_jwt_user(request)
+
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user, internal_user)
+        self.assertEqual(request.user.get_org(), self.org)
+        self.assertTrue(request.user.using_token)
+
+    def test_resolve_jwt_user_fallback_to_org_created_by(self):
+        """_resolve_jwt_user falls back to org.created_by when INTERNAL_USER_EMAIL is not configured."""
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"project_uuid": str(self.org.proj_uuid)}
+        request.project_uuid = str(self.org.proj_uuid)
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL=""):
+            view._resolve_jwt_user(request)
+
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user, self.org.created_by)
+        self.assertEqual(request.user.get_org(), self.org)
+
+    def test_resolve_jwt_user_fallback_when_internal_email_not_found(self):
+        """_resolve_jwt_user falls back to org.created_by when INTERNAL_USER_EMAIL user does not exist."""
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"project_uuid": str(self.org.proj_uuid)}
+        request.project_uuid = str(self.org.proj_uuid)
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL="nonexistent@system.local"):
+            view._resolve_jwt_user(request)
+
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user, self.org.created_by)
+
+    def test_resolve_jwt_user_ignores_query_project_when_token_has_channel_only(self):
+        """SEC-05: a channel-only JWT must not adopt ``?project_uuid=`` of another org."""
+        channel = self.create_channel("TT", "JWT Channel", "99999")
+        self.org2.proj_uuid = self.org2.proj_uuid or uuid.uuid4()
+        self.org2.save(update_fields=("proj_uuid",))
+
+        factory = APIRequestFactory()
+        django_request = factory.get(f"/api/v2/contacts.json?project_uuid={self.org2.proj_uuid}")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"channel_uuid": str(channel.uuid)}
+        request.channel_uuid = str(channel.uuid)
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL=""):
+            view._resolve_jwt_user(request)
+
+        self.assertEqual(request._org, channel.org)
+        self.assertEqual(request._org.id, self.org.id)
+
+    def test_resolve_jwt_user_uses_token_project_not_query(self):
+        """SEC-05: JWT project claim wins over ``?project_uuid=``."""
+        self.org.proj_uuid = self.org.proj_uuid or uuid.uuid4()
+        self.org.save(update_fields=("proj_uuid",))
+        self.org2.proj_uuid = self.org2.proj_uuid or uuid.uuid4()
+        self.org2.save(update_fields=("proj_uuid",))
+
+        factory = APIRequestFactory()
+        django_request = factory.get(f"/api/v2/contacts.json?project_uuid={self.org2.proj_uuid}")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"project_uuid": str(self.org.proj_uuid)}
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL=""):
+            view._resolve_jwt_user(request)
+
+        self.assertEqual(request._org.id, self.org.id)
+
+    def test_resolve_jwt_user_rejects_channel_from_other_org(self):
+        """SEC-05: token project + channel of another org is rejected."""
+        self.org.proj_uuid = self.org.proj_uuid or uuid.uuid4()
+        self.org.save(update_fields=("proj_uuid",))
+        channel_b = self.create_channel("TT", "Other Org Channel", "88888", org=self.org2)
+
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {
+            "project_uuid": str(self.org.proj_uuid),
+            "channel_uuid": str(channel_b.uuid),
+        }
+        view.request = request
+
+        with self.assertRaises(InvalidQueryError):
+            view._resolve_jwt_user(request)
+
+    def test_resolve_jwt_user_with_channel_uuid(self):
+        """_resolve_jwt_user resolves org via channel_uuid."""
+        channel = self.create_channel("TT", "JWT Channel", "99999")
+
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"channel_uuid": str(channel.uuid)}
+        request.channel_uuid = str(channel.uuid)
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL=""):
+            view._resolve_jwt_user(request)
+
+        self.assertEqual(request._org, channel.org)
+        self.assertFalse(request.user.is_anonymous)
+
+    def test_resolve_jwt_user_no_project_no_channel_returns_early(self):
+        """_resolve_jwt_user returns early when neither project_uuid nor channel_uuid is present."""
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"some": "data"}
+        view.request = request
+
+        view._resolve_jwt_user(request)
+
+        self.assertFalse(hasattr(request, "_org"))
+        self.assertTrue(request.user.is_anonymous)
+
+    def test_resolve_jwt_user_invalid_project_raises(self):
+        """_resolve_jwt_user raises InvalidQueryError for invalid project_uuid."""
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"project_uuid": str(uuid.uuid4())}
+        request.project_uuid = str(uuid.uuid4())
+        view.request = request
+
+        with self.assertRaises(InvalidQueryError):
+            view._resolve_jwt_user(request)
+
+    def test_resolve_jwt_user_invalid_channel_raises(self):
+        """_resolve_jwt_user raises InvalidQueryError for invalid channel_uuid."""
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"channel_uuid": str(uuid.uuid4())}
+        request.channel_uuid = str(uuid.uuid4())
+        view.request = request
+
+        with self.assertRaises(InvalidQueryError):
+            view._resolve_jwt_user(request)
+
+    def test_resolve_org_from_params_channel_validation_error(self):
+        """_resolve_org_from_params catches ValidationError when channel uuid causes DB validation failure."""
+        view = BaseAPIView()
+        view.format_kwarg = None
+
+        with patch("temba.channels.models.Channel.objects") as mock_qs:
+            mock_qs.select_related.return_value.filter.return_value.first.side_effect = ValidationError("invalid uuid")
+            with self.assertRaises(InvalidQueryError):
+                view._resolve_org_from_params(None, "bad-channel-uuid")
+
+    def test_set_org_from_request_user_rejects_attribute_assignment(self):
+        """set_org_from_request handles user objects that reject attribute assignment."""
+
+        class FrozenUser:
+            __slots__ = ()
+
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json", data={"project": str(self.org.proj_uuid)})
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = FrozenUser()
+        view.request = request
+
+        view.set_org_from_request(request)
+        self.assertEqual(request._org, self.org)
+
+    def test_perform_authentication_routes_jwt_to_resolve_jwt_user(self):
+        """perform_authentication calls _resolve_jwt_user when jwt_payload is present."""
+        internal_user = User.objects.create_user("jwt-internal@test.local", "jwt-internal@test.local")
+
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = AnonymousUser()
+        request.jwt_payload = {"project_uuid": str(self.org.proj_uuid)}
+        request.project_uuid = str(self.org.proj_uuid)
+        view.request = request
+
+        with override_settings(INTERNAL_USER_EMAIL="jwt-internal@test.local"):
+            view.perform_authentication(request)
+
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user, internal_user)
+
+    def test_perform_authentication_routes_non_jwt_to_set_org(self):
+        """perform_authentication calls set_org_from_request when jwt_payload is absent."""
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json", data={"project": str(self.org.proj_uuid)})
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = SimpleNamespace(set_org=Mock(), is_anonymous=False, is_active=True)
+        request.auth = None
+        view.request = request
+
+        view.perform_authentication(request)
+
+        self.assertEqual(request._org, self.org)
+        request.user.set_org.assert_called_once_with(self.org)
+
+    def _make_session_auth_request(self, *, email, project_uuid=None, auth=True):
+        factory = APIRequestFactory()
+        django_request = factory.get("/api/v2/contacts.json")
+        view = BaseAPIView()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = SessionUser(email=email)
+        if project_uuid is not None:
+            request.project_uuid = project_uuid
+        if auth:
+            request.auth = SessionContext(
+                project=project_uuid or "unused",
+                user=email,
+                expire_at="2026-12-31T00:00:00+00:00",
+            )
+        else:
+            request.auth = None
+        view.request = request
+        return view, request
+
+    def test_resolve_session_user_with_org_member(self):
+        """_resolve_session_user replaces SessionUser with the Django member and clears auth."""
+        view, request = self._make_session_auth_request(
+            email=self.admin.email,
+            project_uuid=str(self.org.proj_uuid),
+        )
+
+        view._resolve_session_user(request)
+
+        self.assertIsNone(request.auth)
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user, self.admin)
+        self.assertEqual(request.user.get_org(), self.org)
+        self.assertTrue(request.user.using_token)
+
+    def test_resolve_session_user_unknown_email_becomes_anonymous(self):
+        """_resolve_session_user denies when the session email has no Django user."""
+        view, request = self._make_session_auth_request(
+            email="missing@example.com",
+            project_uuid=str(self.org.proj_uuid),
+        )
+
+        view._resolve_session_user(request)
+
+        self.assertIsNone(request.auth)
+        self.assertTrue(request.user.is_anonymous)
+
+    def test_resolve_session_user_non_member_becomes_anonymous(self):
+        """_resolve_session_user denies when the Django user is not in the org."""
+        view, request = self._make_session_auth_request(
+            email=self.admin2.email,
+            project_uuid=str(self.org.proj_uuid),
+        )
+
+        view._resolve_session_user(request)
+
+        self.assertIsNone(request.auth)
+        self.assertTrue(request.user.is_anonymous)
+
+    def test_resolve_session_user_without_project_uuid_becomes_anonymous(self):
+        """_resolve_session_user clears auth and anonymizes when project_uuid is missing."""
+        view, request = self._make_session_auth_request(email=self.admin.email, project_uuid=None)
+
+        view._resolve_session_user(request)
+
+        self.assertIsNone(request.auth)
+        self.assertTrue(request.user.is_anonymous)
+        self.assertFalse(hasattr(request, "_org"))
+
+    def test_resolve_session_user_invalid_project_raises(self):
+        """_resolve_session_user raises InvalidQueryError for an unknown project_uuid."""
+        view, request = self._make_session_auth_request(
+            email=self.admin.email,
+            project_uuid=str(uuid.uuid4()),
+        )
+
+        with self.assertRaises(InvalidQueryError):
+            view._resolve_session_user(request)
+
+        self.assertIsNone(request.auth)
+
+    def test_perform_authentication_routes_session_to_resolve_session_user(self):
+        """perform_authentication calls _resolve_session_user when auth is SessionContext."""
+        view, request = self._make_session_auth_request(
+            email=self.admin.email,
+            project_uuid=str(self.org.proj_uuid),
+        )
+
+        view.perform_authentication(request)
+
+        self.assertIsNone(request.auth)
+        self.assertEqual(request._org, self.org)
+        self.assertEqual(request.user, self.admin)
+        self.assertTrue(request.user.using_token)
+
+    def test_permission_classes_allow_jwt_without_api_token(self):
+        """HasValidJWT | APIPermission allows access with valid JWT even without API token."""
+        from temba.api.v2.permissions import HasValidJWT as HasValidJWTPermission
+
+        combined_permission_class = HasValidJWTPermission | APIPermission
+        permission = combined_permission_class()
+
+        # Simulated request with jwt_payload (should pass HasValidJWT)
+        jwt_request = SimpleNamespace(jwt_payload={"project_uuid": str(self.org.proj_uuid)})
+        mock_view = SimpleNamespace(permission=None)
+        self.assertTrue(permission.has_permission(jwt_request, mock_view))
+
+        # Simulated request without jwt_payload and anonymous user (should fail both)
+        no_jwt_request = SimpleNamespace(jwt_payload=None, user=AnonymousUser(), auth=None)
+        mock_view_with_perm = SimpleNamespace(permission="contacts.contact_api")
+        self.assertFalse(permission.has_permission(no_jwt_request, mock_view_with_perm))
+
+    @patch("temba.api.v2.services.events.fetch_events_for_org")
+    def test_events_endpoint_uses_org_without_user(self, mock_fetch_events):
+        mock_fetch_events.return_value = [{"event": "ok"}]
+        factory = APIRequestFactory()
+        django_request = factory.get(
+            "/api/v2/events.json",
+            data={"date_start": "2025-01-01T00:00:00Z", "date_end": "2025-01-02T00:00:00Z"},
+        )
+        view = EventsEndpoint()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = None
+        request._org = self.org
+        view.request = request
+
+        response = view.get(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [{"event": "ok"}])
+        called_user = mock_fetch_events.call_args[0][0]
+        self.assertEqual(called_user.get_org(), self.org)
+
+    @patch("temba.api.v2.services.events.fetch_event_counts_for_org")
+    def test_events_group_by_endpoint_uses_org_without_user(self, mock_fetch_counts):
+        mock_fetch_counts.return_value = [{"count": 1}]
+        factory = APIRequestFactory()
+        django_request = factory.get(
+            "/api/v2/events_group_by.json",
+            data={"date_start": "2025-01-01T00:00:00Z", "date_end": "2025-01-02T00:00:00Z"},
+        )
+        view = EventsGroupByCountEndpoint()
+        view.format_kwarg = None
+        request = view.initialize_request(django_request)
+        request.user = None
+        request._org = self.org
+        view.request = request
+
+        response = view.get(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, [{"count": 1}])
+        called_user = mock_fetch_counts.call_args[0][0]
+        self.assertEqual(called_user.get_org(), self.org)
 
     def test_explorer(self):
         url = reverse("api.v2.explorer")
@@ -853,6 +1494,18 @@ class APITest(TembaTest):
         broadcast = Broadcast.objects.get(id=response.json()["id"])
         self.assertEqual({"base": "You are @fields.age"}, broadcast.text)
 
+        # urns accept up to 1000 items per request (see BroadcastWriteSerializer)
+        response = self.postJSON(
+            url,
+            None,
+            {"text": "Bulk", "urns": [f"twitter:user{i}" for i in range(1001)]},
+        )
+        self.assertResponseError(response, "urns", "This field can only contain up to 1000 items.")
+
+        # groups limit is unchanged at 100
+        response = self.postJSON(url, None, {"text": "Bulk", "groups": [str(uuid.uuid4()) for _ in range(101)]})
+        self.assertResponseError(response, "groups", "This field can only contain up to 100 items.")
+
         # try sending as a flagged org
         self.org.flag()
         response = self.postJSON(url, None, {"text": "Hello", "urns": ["twitter:franky"]})
@@ -966,6 +1619,28 @@ class APITest(TembaTest):
         response = self.postJSON(url, None, {"text": "Hello", "msg": {"text": "Test"}})
         self.assertResponseError(response, "non_field_errors", "Must provide either urns, contacts or groups")
 
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:BR.35029025746744354"],
+                "msg": {"text": "Send a message"},
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(["whatsapp:BR.35029025746744354"], response.json()["urns"])
+
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:US.ENT.11815799212886844830"],
+                "msg": {"text": "Send a message"},
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(["whatsapp:US.ENT.11815799212886844830"], response.json()["urns"])
+
         # try to create new broadcast with no recipients
         response = self.postJSON(url, None, {"text": "Hello"})
         self.assertEqual(response.json(), {"msg": ["This field is required."]})
@@ -1045,7 +1720,10 @@ class APITest(TembaTest):
             },
         )
 
-        self.assertEqual(response.json(), {"msg": ["Must provide either text, attachments, template or action_type"]})
+        self.assertEqual(
+            response.json(),
+            {"msg": ["Must provide either text, attachments, template, action_type or carousel"]},
+        )
 
         # send a msg with a defined channel
         response = self.postJSON(
@@ -1067,6 +1745,106 @@ class APITest(TembaTest):
         self.assertEqual(expected_metadata, broadcast.metadata)
         self.assertEqual(channel, broadcast.channel)
 
+        # send a msg with carousel only
+        carousel_msg = {
+            "carousel": [
+                {
+                    "body": "Hello body 1",
+                    "buttons": [
+                        {
+                            "sub_type": "url",
+                            "parameters": {"display_text": "Product-0", "url": "https://weni.ai"},
+                        }
+                    ],
+                },
+                {
+                    "body": "Hello body 2",
+                    "buttons": [
+                        {
+                            "sub_type": "url",
+                            "parameters": {"display_text": "Produto-1", "url": "https://weni.ai"},
+                        }
+                    ],
+                },
+            ]
+        }
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "contacts": [self.joe.uuid],
+                "msg": carousel_msg,
+            },
+        )
+        broadcast = Broadcast.objects.get(id=response.json()["id"])
+        self.assertEqual(carousel_msg, broadcast.metadata)
+
+        # send a msg with direct_send, ttl_seconds and direct_send_template_name
+        msg_with_options = {
+            "text": "Urgent message",
+            "direct_send": True,
+            "ttl_seconds": 3600,
+            "direct_send_template_name": "Test Template",
+        }
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "contacts": [self.joe.uuid],
+                "msg": msg_with_options,
+            },
+        )
+        broadcast = Broadcast.objects.get(id=response.json()["id"])
+        self.assertEqual(msg_with_options, broadcast.metadata)
+
+        # direct_send must be boolean
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "contacts": [self.joe.uuid],
+                "msg": {"text": "Test", "direct_send": "true"},
+            },
+        )
+        self.assertResponseError(response, "msg", "direct_send must be a boolean")
+
+        # ttl_seconds must be integer and non-negative
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "contacts": [self.joe.uuid],
+                "msg": {"text": "Test", "ttl_seconds": "3600"},
+            },
+        )
+        self.assertResponseError(response, "msg", "ttl_seconds must be an integer")
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "contacts": [self.joe.uuid],
+                "msg": {"text": "Test", "ttl_seconds": -1},
+            },
+        )
+        self.assertResponseError(response, "msg", "ttl_seconds must be a non-negative integer")
+
+        # direct_send_template_name must be a string
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "contacts": [self.joe.uuid],
+                "msg": {"text": "Test", "direct_send_template_name": 1},
+            },
+        )
+        self.assertResponseError(response, "msg", "direct_send_template_name must be a string")
+
         # send a msg with a non whatsapp cloud defined channel
         response = self.postJSON(
             url,
@@ -1081,7 +1859,9 @@ class APITest(TembaTest):
             },
         )
 
-        self.assertResponseError(response, "non_field_errors", "Channel must be a WhatsApp Cloud channel")
+        broadcast = Broadcast.objects.get(id=response.json()["id"])
+        self.assertEqual({"text": "Send a message"}, broadcast.metadata)
+        self.assertEqual(self.channel, broadcast.channel)
 
         # send a msg with a non existing channel
         response = self.postJSON(
@@ -1256,6 +2036,205 @@ class APITest(TembaTest):
             },
         )
         self.assertResponseError(response, "non_field_errors", "Template with name Away not found.")
+
+        ig_channel = self.create_channel("IG", "Instagram: Demo", "12345", org=self.org)
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["instagram:5678"],
+                "channel": str(ig_channel.uuid),
+                "msg": {
+                    "text": "Thanks for your comment!",
+                    "ig_comment_id": "30065218",
+                    "ig_response_type": "comment",
+                },
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        broadcast = Broadcast.objects.get(id=response.json()["id"])
+        self.assertEqual(
+            {
+                "text": "Thanks for your comment!",
+                "ig_comment_id": "30065218",
+                "ig_response_type": "comment",
+            },
+            broadcast.metadata,
+        )
+
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["instagram:5678"],
+                "channel": str(ig_channel.uuid),
+                "msg": {
+                    "text": "Thanks for your comment!",
+                    "ig_comment_id": "30065218",
+                },
+            },
+        )
+        self.assertResponseError(response, "msg", "ig_response_type is required when ig_comment_id is provided")
+
+        # ig_comment_id must be a string
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["instagram:5678"],
+                "channel": str(ig_channel.uuid),
+                "msg": {
+                    "text": "Thanks for your comment!",
+                    "ig_comment_id": 30065218,
+                    "ig_response_type": "comment",
+                },
+            },
+        )
+        self.assertResponseError(response, "msg", "ig_comment_id must be a string")
+
+        # ig_response_type must be comment or dm_comment
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["instagram:5678"],
+                "channel": str(ig_channel.uuid),
+                "msg": {
+                    "text": "Thanks for your comment!",
+                    "ig_comment_id": "30065218",
+                    "ig_response_type": "invalid",
+                },
+            },
+        )
+        self.assertResponseError(response, "msg", "ig_response_type must be either comment or dm_comment")
+
+        # ig_comment_id is required when ig_response_type is provided
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["instagram:5678"],
+                "channel": str(ig_channel.uuid),
+                "msg": {
+                    "text": "Thanks for your comment!",
+                    "ig_response_type": "comment",
+                },
+            },
+        )
+        self.assertResponseError(response, "msg", "ig_comment_id is required when ig_response_type is provided")
+
+        # urns and contacts accept up to 1000 items per request (see WhatsappBroadcastWriteSerializer)
+        many_urns = [f"whatsapp:556199{str(i).zfill(7)}" for i in range(1000)]
+        response = self.postJSON(url, None, {"urns": many_urns, "msg": {"text": "Bulk"}})
+        self.assertEqual(response.status_code, 201)
+
+        # one more than the limit gets rejected with the new threshold
+        response = self.postJSON(url, None, {"urns": many_urns + ["whatsapp:5561999999999"], "msg": {"text": "Bulk"}})
+        self.assertResponseError(response, "urns", "This field can only contain up to 1000 items.")
+
+        # groups limit is unchanged at 100
+        response = self.postJSON(
+            url, None, {"groups": [str(uuid.uuid4()) for _ in range(101)], "msg": {"text": "Bulk"}}
+        )
+        self.assertResponseError(response, "groups", "This field can only contain up to 100 items.")
+
+    @patch("temba.mailroom.queue_broadcast")
+    def test_whatsapp_broadcasts_custom_data(self, mock_queue_broadcast):
+        url = reverse("api.v2.whatsapp_broadcasts")
+        self.assertEndpointAccess(url)
+
+        custom_data = {
+            "order_id": "1234567890-01",
+            "coupon": {"code": "BLACKFRIDAY10", "expires_at": "2026-11-30T23:59:59Z"},
+            "tags": ["vip", "recovery"],
+        }
+        wac = self.create_channel("WAC", "WhatsApp Cloud", "1234", org=self.org)
+        wwc = self.create_channel("WWC", "Web Chat", "chat-1", org=self.org)
+
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5561912345678"],
+                "channel": str(wac.uuid),
+                "msg": {"text": "Hi", "custom_data": custom_data},
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        broadcast = Broadcast.objects.get(id=response.json()["id"])
+        self.assertEqual(custom_data, broadcast.metadata["custom_data"])
+        self.assertEqual(wac, broadcast.channel)
+
+        response = self.postJSON(
+            url, None, {"urns": ["whatsapp:5561912345678"], "msg": {"text": "Hi", "custom_data": custom_data}}
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(custom_data, Broadcast.objects.get(id=response.json()["id"]).metadata["custom_data"])
+
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["ext:4f7a0c1e-0b9e-4d33-8a5b-9b6a2f1d8c11"],
+                "channel": str(wwc.uuid),
+                "msg": {"text": "Hi", "custom_data": custom_data},
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(custom_data, Broadcast.objects.get(id=response.json()["id"]).metadata["custom_data"])
+
+        response = self.postJSON(url, None, {"urns": ["whatsapp:5561912345678"], "msg": {"text": "Hi"}})
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn("custom_data", Broadcast.objects.get(id=response.json()["id"]).metadata)
+
+        response = self.postJSON(
+            url, None, {"urns": ["whatsapp:5561912345678"], "msg": {"text": "Hi", "custom_data": {}}}
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertNotIn("custom_data", Broadcast.objects.get(id=response.json()["id"]).metadata)
+
+        before_invalid = Broadcast.objects.filter(org=self.org).count()
+        invalid_cases = [
+            (None, "custom_data must be an object"),
+            ("x", "custom_data must be an object"),
+            ([], "custom_data must be an object"),
+            (1, "custom_data must be an object"),
+            ({"pad": "x" * 16385}, "custom_data must be at most 16384 bytes when serialized"),
+            (_nested_custom_data(33), "custom_data must have at most 32 levels of nesting"),
+            ({"$x": 1}, "custom_data keys must not start with '$' or contain '.'"),
+            ({"outer": {"a.b": 1}}, "custom_data keys must not start with '$' or contain '.'"),
+            ({"items": [{"bad.key": True}]}, "custom_data keys must not start with '$' or contain '.'"),
+        ]
+        for payload, message in invalid_cases:
+            response = self.postJSON(
+                url, None, {"urns": ["whatsapp:5561912345678"], "msg": {"text": "Hi", "custom_data": payload}}
+            )
+            self.assertResponseError(response, "msg", message)
+        self.assertEqual(before_invalid, Broadcast.objects.filter(org=self.org).count())
+
+    @patch("temba.mailroom.queue_broadcast")
+    @mock_mailroom
+    def test_whatsapp_broadcasts_trigger_flow_with_urns(self, mocks, mock_queue_broadcast):
+        url = reverse("api.v2.whatsapp_broadcasts")
+        self.assertEndpointAccess(url)
+
+        flow = self.create_flow(flow_type=Flow.TYPE_MESSAGE)
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "urns": ["whatsapp:5511999999999"],
+                "trigger_flow_uuid": str(flow.uuid),
+                "msg": {"text": "Hello"},
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        data = response.json()
+        self.assertEqual(data["groups"], [])
+        self.assertIn("trigger_group", data["metadata"])
+        association = ManagedTriggerGroup.objects.get(org=self.org, flow=flow)
+        self.assertEqual(str(association.group.uuid), data["metadata"]["trigger_group"]["uuid"])
+        self.assertEqual(association.group.contacts.count(), 1)
 
     def test_archives(self):
         url = reverse("api.v2.archives")
@@ -1553,7 +2532,7 @@ class APITest(TembaTest):
                 {
                     "uuid": event3.uuid,
                     "campaign": {"uuid": campaign3.uuid, "name": "Alerts"},
-                    "relative_to": {"key": "created_on", "label": "Created On"},
+                    "relative_to": {"key": "created_on", "label": "Created on"},
                     "offset": 6,
                     "unit": "hours",
                     "delivery_hour": 12,
@@ -2342,6 +3321,63 @@ class APITest(TembaTest):
         self.assertEqual(set(jean.user_groups.all()), {group})
         self.assertEqual(jean.get_field_value(nickname), "Jado")
 
+        # bare phone numbers default to whatsapp URNs
+        response = self.postJSON(url, None, {"name": "WhatsUser", "urns": ["+250788999999"]})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["urns"], ["whatsapp:250788999999"])
+
+        whats_user = Contact.objects.get(name="WhatsUser")
+        self.assertEqual(set(whats_user.urns.values_list("identity", flat=True)), {"whatsapp:250788999999"})
+
+        # bare local numbers default to whatsapp without country normalization
+        self.org.timezone = "America/Sao_Paulo"
+        self.org.save(update_fields=("timezone",))
+        if "default_country" in self.org.__dict__:
+            del self.org.__dict__["default_country"]
+
+        response = self.postJSON(url, None, {"name": "BR User", "urns": ["11987654321"]})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["urns"], ["whatsapp:11987654321"])
+
+        # restore default org country for subsequent tests in this method
+        self.org.timezone = "Africa/Kigali"
+        self.org.save(update_fields=("timezone",))
+        if "default_country" in self.org.__dict__:
+            del self.org.__dict__["default_country"]
+
+        # explicit tel scheme is preserved
+        response = self.postJSON(url, None, {"name": "TelUser", "urns": ["tel:+250788888888"]})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["urns"], ["tel:+250788888888"])
+
+        # explicit whatsapp scheme is preserved
+        response = self.postJSON(url, None, {"name": "ExplicitWhats", "urns": ["whatsapp:250788777777"]})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["urns"], ["whatsapp:250788777777"])
+
+        response = self.postJSON(url, None, {"name": "BSUID Contact", "urns": ["whatsapp:BR.35029025746744354"]})
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["urns"], ["whatsapp:BR.35029025746744354"])
+
+        response = self.postJSON(
+            url,
+            None,
+            {"name": "Parent BSUID Contact", "urns": ["whatsapp:US.ENT.11815799212886844830"]},
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["urns"], ["whatsapp:US.ENT.11815799212886844830"])
+
+        response = self.postJSON(url, None, {"name": "Bare BSUID", "urns": ["BR.35029025746744354"]})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.json()["urns"],
+            {
+                "0": [
+                    "Invalid URN: BR.35029025746744354. WhatsApp BSUID identifiers must include the whatsapp: scheme."
+                ]
+            },
+        )
+
         # try to create with group from other org
         response = self.postJSON(url, None, {"name": "Jim", "groups": [other_org_group.uuid]})
         self.assertResponseError(response, "groups", f"No such object: {other_org_group.uuid}")
@@ -2568,6 +3604,20 @@ class APITest(TembaTest):
 
         response = self.postJSON(url, "urn=%s" % quote_plus("whatsapp:5589912345678"), {"name": "Rochel"})
         self.assertEqual(response.status_code, 200)
+
+        # reject names that exceed the configured maximum length
+        response = self.postJSON(url, None, {"name": "x" * 101, "urns": ["tel:+250787000111"]})
+        self.assertResponseError(response, "name", "Contact name can't exceed 100 characters")
+
+        # reject empty/whitespace-only names when explicitly provided
+        response = self.postJSON(url, None, {"name": "   ", "urns": ["tel:+250787000222"]})
+        self.assertResponseError(response, "name", "Contact name can't be empty")
+
+        # reject tel: URN that passes phonenumbers (4-digit Niue national + 3-digit country code)
+        # but has fewer than 8 digits, exercising validate_contact_phone in the URN field
+        response = self.postJSON(url, None, {"name": "Niue Phone", "urns": ["tel:+6831234"]})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Phone number must have at least 8 digits", response.json()["urns"]["0"])
 
     @mock_mailroom
     def test_contacts_lean(self, mr_mocks):
@@ -3134,7 +4184,7 @@ class APITest(TembaTest):
 
         # try again with some invalid values
         response = self.postJSON(url, None, {"label": "!@#$%", "value_type": "video"})
-        self.assertResponseError(response, "label", "Can only contain letters, numbers and hypens.")
+        self.assertResponseError(response, "label", "Can only contain letters, numbers, hyphens and underscores.")
         self.assertResponseError(response, "value_type", '"video" is not a valid choice.')
 
         # try again with a label that would generate an invalid key
@@ -3144,6 +4194,28 @@ class APITest(TembaTest):
         # try again with a label that's already taken
         response = self.postJSON(url, None, {"label": "nick name", "value_type": "text"})
         self.assertResponseError(response, "label", "This field must be unique.")
+
+        # try with a label containing underscores that conflicts with existing key
+        response = self.postJSON(url, None, {"label": "nick_name", "value_type": "text"})
+        self.assertResponseError(
+            response, "label", 'Generated key "nick_name" conflicts with an existing contact field.'
+        )
+
+        # try with a hyphenated label that also conflicts with existing key
+        response = self.postJSON(url, None, {"label": "nick-name", "value_type": "text"})
+        self.assertResponseError(
+            response, "label", 'Generated key "nick_name" conflicts with an existing contact field.'
+        )
+
+        # create a new field with underscore in label
+        response = self.postJSON(url, None, {"label": "fun_score", "value_type": "numeric"})
+        self.assertEqual(response.status_code, 201)
+        fun_score = ContactField.user_fields.get(org=self.org, key="fun_score", is_active=True)
+        self.assertEqual(fun_score.label, "fun_score")
+
+        # update existing field with underscore label preserving its own key should work
+        response = self.postJSON(url, "key=fun_score", {"label": "fun_score", "value_type": "text"})
+        self.assertEqual(response.status_code, 200)
 
         # create a new field
         response = self.postJSON(url, None, {"label": "Age", "value_type": "numeric"})
@@ -3214,99 +4286,49 @@ class APITest(TembaTest):
         resp_json = response.json()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(resp_json["next"], None)
-        self.assertEqual(
-            resp_json["results"],
-            [
-                {
-                    "uuid": archived.uuid,
-                    "name": "Favorites",
-                    "type": "message",
-                    "archived": True,
-                    "labels": [],
-                    "expires": 720,
-                    "runs": {"active": 0, "completed": 0, "interrupted": 0, "expired": 0},
-                    "results": [
-                        {
-                            "key": "color",
-                            "name": "Color",
-                            "categories": ["Red", "Green", "Blue", "Cyan", "Other"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                        {
-                            "key": "beer",
-                            "name": "Beer",
-                            "categories": ["Mutzig", "Primus", "Turbo King", "Skol", "Other"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                        {
-                            "key": "name",
-                            "name": "Name",
-                            "categories": ["All Responses"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                    ],
-                    "parent_refs": [],
-                    "created_on": format_datetime(archived.created_on),
-                    "modified_on": format_datetime(archived.modified_on),
-                },
-                {
-                    "uuid": color.uuid,
-                    "name": "Color Flow",
-                    "type": "message",
-                    "archived": False,
-                    "labels": [{"uuid": reporting.uuid, "name": "Reporting"}],
-                    "expires": 10080,
-                    "runs": {"active": 0, "completed": 1, "interrupted": 0, "expired": 0},
-                    "results": [
-                        {
-                            "key": "color",
-                            "name": "color",
-                            "categories": ["Orange", "Blue", "Other", "Nothing"],
-                            "node_uuids": [matchers.UUID4String()],
-                        }
-                    ],
-                    "parent_refs": [],
-                    "created_on": format_datetime(color.created_on),
-                    "modified_on": format_datetime(color.modified_on),
-                },
-                {
-                    "uuid": survey.uuid,
-                    "name": "Media Survey",
-                    "type": "survey",
-                    "archived": False,
-                    "labels": [],
-                    "expires": 10080,
-                    "runs": {"active": 0, "completed": 0, "interrupted": 0, "expired": 0},
-                    "results": [
-                        {
-                            "key": "name",
-                            "name": "Name",
-                            "categories": ["All Responses"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                        {
-                            "key": "photo",
-                            "name": "Photo",
-                            "categories": ["All Responses"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                        {
-                            "key": "location",
-                            "name": "Location",
-                            "categories": ["All Responses"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                        {
-                            "key": "video",
-                            "name": "Video",
-                            "categories": ["All Responses"],
-                            "node_uuids": [matchers.UUID4String()],
-                        },
-                    ],
-                    "parent_refs": [],
-                    "created_on": format_datetime(survey.created_on),
-                    "modified_on": format_datetime(survey.modified_on),
-                },
+        self.assertResultsByUUID(response, [archived, color, survey])
+
+        by_uuid = {r["uuid"]: r for r in resp_json["results"]}
+
+        self.assertFlowReadResponse(
+            by_uuid[str(archived.uuid)],
+            archived,
+            flow_type="message",
+            archived=True,
+            labels=[],
+            expires=720,
+            runs={"active": 0, "completed": 0, "interrupted": 0, "expired": 0},
+            results=[
+                {"key": "color", "name": "Color", "categories": ["Red", "Green", "Blue", "Cyan", "Other"]},
+                {"key": "beer", "name": "Beer", "categories": ["Mutzig", "Primus", "Turbo King", "Skol", "Other"]},
+                {"key": "name", "name": "Name", "categories": ["All Responses"]},
+            ],
+        )
+        self.assertFlowReadResponse(
+            by_uuid[str(color.uuid)],
+            color,
+            flow_type="message",
+            archived=False,
+            labels=[{"uuid": str(reporting.uuid), "name": "Reporting"}],
+            expires=10080,
+            runs={"active": 0, "completed": 1, "interrupted": 0, "expired": 0},
+            results=[
+                {"key": "color", "name": "color", "categories": ["Orange", "Blue", "Other", "Nothing"]},
+            ],
+        )
+        self.assertFlowReadResponse(
+            by_uuid[str(survey.uuid)],
+            survey,
+            flow_type="survey",
+            archived=False,
+            labels=[],
+            expires=10080,
+            runs={"active": 0, "completed": 0, "interrupted": 0, "expired": 0},
+            results=[
+                {"key": "name", "name": "Name", "categories": ["All Responses"]},
+                {"key": "photo", "name": "Photo", "categories": ["All Responses"]},
+                {"key": "location", "name": "Location", "categories": ["All Responses"]},
+                {"key": "video", "name": "Video", "categories": ["All Responses"]},
             ],
         )
 
@@ -3335,6 +4357,8 @@ class APITest(TembaTest):
         response = self.fetchJSON(url, "labels=Reporting")
         self.assertResultsByUUID(response, [color])
 
+        color.refresh_from_db(fields=("modified_on",))
+
         # filter by before
         response = self.fetchJSON(url, "before=%s" % format_datetime(color.modified_on))
         self.assertResultsByUUID(response, [color, survey])
@@ -3342,6 +4366,53 @@ class APITest(TembaTest):
         # filter by after
         response = self.fetchJSON(url, "after=%s" % format_datetime(color.modified_on))
         self.assertResultsByUUID(response, [archived, color])
+
+        # order by name
+        response = self.fetchJSON(url, "order_by=name")
+        self.assertResultsByUUID(response, [color, archived, survey])
+
+        response = self.fetchJSON(url, "order_by=-name")
+        self.assertResultsByUUID(response, [survey, archived, color])
+
+        # order by created_on
+        response = self.fetchJSON(url, "order_by=created_on")
+        self.assertResultsByUUID(response, [survey, color, archived])
+
+        response = self.fetchJSON(url, "order_by=-created_on")
+        self.assertResultsByUUID(response, [archived, color, survey])
+
+        # invalid order_by
+        response = self.fetchJSON(url, "order_by=uuid")
+        self.assertResponseError(
+            response, None, "Invalid value for order_by, must be one of: name, -name, created_on, -created_on"
+        )
+
+        # cursor pagination with limit keeps the ordering across pages
+        response = self.fetchJSON(url, "order_by=name&limit=2")
+        resp_json = response.json()
+        self.assertResultsByUUID(response, [color, archived])
+        self.assertNotIn("count", resp_json)
+        self.assertIn("cursor=", resp_json["next"])
+
+        response = self.fetchJSON(resp_json["next"], raw_url=True)
+        self.assertResultsByUUID(response, [survey])
+        self.assertIsNone(response.json()["next"])
+
+        # limit/offset pagination when offset is provided
+        response = self.fetchJSON(url, "order_by=name&limit=1&offset=1")
+        resp_json = response.json()
+        self.assertResultsByUUID(response, [archived])
+        self.assertEqual(resp_json["count"], 3)
+        self.assertIn("offset=2", resp_json["next"])
+        self.assertIn("order_by=name", resp_json["next"])
+
+        response = self.fetchJSON(resp_json["next"], raw_url=True)
+        self.assertResultsByUUID(response, [survey])
+        self.assertIsNone(response.json()["next"])
+
+        response = self.fetchJSON(url, "offset=0")
+        self.assertResultsByUUID(response, [archived, color, survey])
+        self.assertEqual(response.json()["count"], 3)
 
         # inactive flows are never returned
         archived.is_active = False
@@ -3357,7 +4428,7 @@ class APITest(TembaTest):
 
         # create some globals
         global1 = Global.get_or_create(self.org, self.admin, "org_name", "Org Name", "Acme Ltd")
-        global2 = Global.get_or_create(self.org, self.admin, "access_token", "Access Token", "23464373")
+        global2 = Global.get_or_create(self.org, self.admin, "access_token", "Access token", "23464373")
 
         # on another org
         Global.get_or_create(self.org2, self.admin, "thingy", "Thingy", "xyz")
@@ -3374,7 +4445,7 @@ class APITest(TembaTest):
             [
                 {
                     "key": "access_token",
-                    "name": "Access Token",
+                    "name": "Access token",
                     "value": "23464373",
                     "modified_on": format_datetime(global2.modified_on),
                 },
@@ -3414,7 +4485,7 @@ class APITest(TembaTest):
             [
                 {
                     "key": "access_token",
-                    "name": "Access Token",
+                    "name": "Access token",
                     "value": "23464373",
                     "modified_on": format_datetime(global2.modified_on),
                 },
@@ -3820,6 +4891,7 @@ class APITest(TembaTest):
                 "sent_on": format_datetime(msg.sent_on),
                 "modified_on": format_datetime(msg.modified_on),
                 "media": msg.attachments[0] if msg.attachments else None,
+                "failed_reason": failed_reason_for_api(msg),
             },
         )
 
@@ -3982,6 +5054,338 @@ class APITest(TembaTest):
             # for anon orgs, don't return URN values
             response = self.fetchJSON(url, "id=%d" % joe_msg3.pk)
             self.assertIsNone(response.json()["results"][0]["urn"])
+
+        owned = self.create_outgoing_msg(self.joe, "Owned thread", status="F")
+        owned.failed_reason = Msg.FAILED_OTHER_OWNER
+        owned.save(update_fields=("failed_reason",))
+
+        response = self.fetchJSON(url, "id=%d" % owned.pk)
+        row = response.json()["results"][0]
+        self.assertEqual("failed", row["status"])
+        self.assertIsNone(row["failed_reason"])
+        self.assertEqual(
+            {
+                "id",
+                "broadcast",
+                "contact",
+                "urn",
+                "channel",
+                "direction",
+                "type",
+                "status",
+                "archived",
+                "visibility",
+                "text",
+                "labels",
+                "attachments",
+                "created_on",
+                "sent_on",
+                "modified_on",
+                "media",
+                "failed_reason",
+            },
+            set(row.keys()),
+        )
+
+    def test_messages_error_logs(self):
+        self.login(self.admin)
+        url = reverse("api.v2.messages")
+
+        def make_log(msg, **kwargs):
+            values = dict(
+                channel=msg.channel,
+                msg=msg,
+                description="Message Sent",
+                is_error=False,
+                url="https://graph.facebook.com/v17.0/1/messages",
+                method="POST",
+                request="POST /v17.0/1/messages HTTP/1.1\r\nHost: graph.facebook.com\r\n\r\n{}",
+                response="{}",
+                response_status=200,
+                request_time=10,
+            )
+            values.update(kwargs)
+            return ChannelLog.objects.create(**values)
+
+        def listed(msg, query):
+            response = self.fetchJSON(url, query)
+            self.assertEqual(response.status_code, 200)
+            results = response.json()["results"]
+            self.assertEqual(len(results), 1)
+            return results[0]
+
+        reasons = (
+            (Msg.FAILED_SUSPENDED, "suspended"),
+            (Msg.FAILED_LOOPING, "looping"),
+            (Msg.FAILED_ERROR_LIMIT, "error_limit"),
+            (Msg.FAILED_TOO_OLD, "too_old"),
+            (Msg.FAILED_NO_DESTINATION, "no_destination"),
+        )
+        for code, api_value in reasons:
+            msg = self.create_outgoing_msg(self.joe, api_value, status=Msg.STATUS_FAILED)
+            msg.failed_reason = code
+            msg.save(update_fields=["failed_reason"])
+            for query in (f"id={msg.id}", f"id={msg.id}&error_logs=true"):
+                result = listed(msg, query)
+                self.assertEqual(result["failed_reason"], api_value)
+            if code == Msg.FAILED_NO_DESTINATION:
+                result = listed(msg, f"id={msg.id}&error_logs=true")
+                self.assertEqual(result["error_logs"], [])
+            archived = msg.as_archive_json()
+            self.assertNotIn("failed_reason", archived)
+            self.assertNotIn("error_logs", archived)
+
+        plain = self.create_outgoing_msg(self.joe, "delivered", status=Msg.STATUS_DELIVERED)
+        result = listed(plain, f"id={plain.id}")
+        self.assertIsNone(result["failed_reason"])
+        self.assertNotIn("error_logs", result)
+
+        untouched = self.create_outgoing_msg(self.frank, "untouched", status=Msg.STATUS_FAILED)
+        off_counts = []
+        for query in (
+            f"id={untouched.id}",
+            f"id={untouched.id}&error_logs=false",
+            f"id={untouched.id}&error_logs=abc",
+        ):
+            with CaptureQueriesContext(connection) as captured:
+                result = listed(untouched, query)
+            self.assertNotIn("error_logs", result)
+            self.assertIsNone(result["failed_reason"])
+            sql = " ".join(item["sql"] for item in captured.captured_queries)
+            self.assertNotIn("channels_channellog", sql)
+            off_counts.append(len(captured.captured_queries))
+        self.assertEqual(off_counts[0], off_counts[1])
+        self.assertEqual(off_counts[0], off_counts[2])
+
+        # Delivered message with only success logs does not qualify.
+        delivered = self.create_outgoing_msg(self.joe, "ok", status=Msg.STATUS_DELIVERED)
+        make_log(delivered, description="Message Sent")
+        make_log(delivered, description="Status Updated", created_on=timezone.now())
+        result = listed(delivered, f"id={delivered.id}&error_logs=true")
+        self.assertEqual(result["error_logs"], [])
+        self.assertIsNone(result["failed_reason"])
+
+        # No logs at all.
+        bare = self.create_outgoing_msg(self.joe, "bare", status=Msg.STATUS_SENT)
+        result = listed(bare, f"id={bare.id}&error_logs=true")
+        self.assertEqual(result["error_logs"], [])
+
+        failed_without_logs = self.create_outgoing_msg(self.joe, "internal", status=Msg.STATUS_FAILED)
+        result = listed(failed_without_logs, f"id={failed_without_logs.id}&error_logs=true")
+        self.assertEqual(result["error_logs"], [])
+
+        # One error log among success logs: every log, newest first.
+        mixed = self.create_outgoing_msg(self.joe, "mixed", status=Msg.STATUS_SENT)
+        older = timezone.now() - timedelta(minutes=2)
+        middle = timezone.now() - timedelta(minutes=1)
+        newest = timezone.now()
+        make_log(mixed, description="Message Sent", created_on=older, is_error=False)
+        make_log(mixed, description="Message Send Error", created_on=middle, is_error=True, response_status=400)
+        make_log(mixed, description="Status Updated", created_on=newest, is_error=False)
+        result = listed(mixed, f"id={mixed.id}&error_logs=true")
+        self.assertEqual(
+            [item["description"] for item in result["error_logs"]],
+            ["Status Updated", "Message Send Error", "Message Sent"],
+        )
+        self.assertEqual([item["is_error"] for item in result["error_logs"]], [False, True, False])
+
+        # Same timestamp: the most recently recorded log comes first.
+        tied = self.create_outgoing_msg(self.joe, "tied", status=Msg.STATUS_FAILED)
+        stamp = timezone.now()
+        first = make_log(tied, description="first", created_on=stamp)
+        second = make_log(tied, description="second", created_on=stamp)
+        result = listed(tied, f"id={tied.id}&error_logs=true")
+        self.assertGreater(second.id, first.id)
+        self.assertEqual([item["description"] for item in result["error_logs"]], ["second", "first"])
+
+        # Send-time provider failure.
+        send_failed = self.create_outgoing_msg(self.joe, "template", status=Msg.STATUS_FAILED)
+        send_log = make_log(
+            send_failed,
+            description="Message Send Error",
+            is_error=True,
+            response_status=404,
+            request_time=312,
+            response='{"error":{"code":132001}}',
+            created_on=timezone.now(),
+        )
+        result = listed(send_failed, f"id={send_failed.id}&error_logs=true")
+        self.assertIsNone(result["failed_reason"])
+        self.assertEqual(len(result["error_logs"]), 1)
+        item = result["error_logs"][0]
+        self.assertEqual(
+            set(item.keys()),
+            {
+                "created_on",
+                "description",
+                "is_error",
+                "method",
+                "url",
+                "request",
+                "response",
+                "response_status",
+                "elapsed_ms",
+            },
+        )
+        self.assertEqual(item["description"], "Message Send Error")
+        self.assertTrue(item["is_error"])
+        self.assertIn("132001", item["response"])
+        self.assertEqual(item["response_status"], 404)
+        self.assertEqual(item["elapsed_ms"], 312)
+        self.assertEqual(item["created_on"], format_datetime(send_log.created_on))
+
+        # Asynchronous provider failure: status log is not flagged as an error, but the message is failed.
+        async_failed = self.create_outgoing_msg(self.joe, "async", status=Msg.STATUS_FAILED)
+        sent_on = timezone.now() - timedelta(seconds=5)
+        status_on = timezone.now()
+        make_log(async_failed, description="Message Sent", is_error=False, response_status=200, created_on=sent_on)
+        make_log(
+            async_failed,
+            description="Status Updated",
+            is_error=False,
+            response_status=200,
+            request='{"statuses":[{"errors":[{"code":131049}]}]}',
+            response='{"message":"Events Handled"}',
+            created_on=status_on,
+        )
+        result = listed(async_failed, f"id={async_failed.id}&error_logs=true")
+        self.assertEqual([item["description"] for item in result["error_logs"]], ["Status Updated", "Message Sent"])
+        self.assertEqual([item["is_error"] for item in result["error_logs"]], [False, False])
+        self.assertIn("131049", result["error_logs"][0]["request"])
+        self.assertIsNone(result["failed_reason"])
+
+        # Errored messages qualify by status even when every log succeeded.
+        errored = self.create_outgoing_msg(self.joe, "retry", status=Msg.STATUS_ERRORED)
+        make_log(errored, description="Message Sent", is_error=False)
+        result = listed(errored, f"id={errored.id}&error_logs=true")
+        self.assertEqual([item["description"] for item in result["error_logs"]], ["Message Sent"])
+
+        # Missing HTTP metadata stays null.
+        incomplete = self.create_outgoing_msg(self.joe, "incomplete", status=Msg.STATUS_FAILED)
+        make_log(incomplete, response_status=None, request_time=None, response=None)
+        result = listed(incomplete, f"id={incomplete.id}&error_logs=true")
+        self.assertIsNone(result["error_logs"][0]["response_status"])
+        self.assertIsNone(result["error_logs"][0]["elapsed_ms"])
+        self.assertIsNone(result["error_logs"][0]["response"])
+
+        # Letter case and the documented maximum page size.
+        result = listed(send_failed, f"id={send_failed.id}&error_logs=TRUE")
+        self.assertIn("error_logs", result)
+        result = listed(send_failed, f"id={send_failed.id}&error_logs=True")
+        self.assertEqual(len(result["error_logs"]), 1)
+        response = self.fetchJSON(url, "error_logs=true&limit=1000")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("error_logs", response.json()["results"][0])
+
+        # error_logs does not change which messages a broadcast filter returns.
+        broadcast = self.create_broadcast(self.user, "batch", contacts=[self.joe])
+        without = {row["id"] for row in self.fetchJSON(url, f"broadcast={broadcast.id}").json()["results"]}
+        with_logs = self.fetchJSON(url, f"broadcast={broadcast.id}&error_logs=true").json()["results"]
+        self.assertEqual(without, {row["id"] for row in with_logs})
+        self.assertTrue(all("error_logs" in row for row in with_logs))
+        self.assertTrue(all("failed_reason" in row for row in with_logs))
+
+        # Redaction: Authorization in either case, in request and response, and the system-user token.
+        secret = "secret-token"
+        path = send_failed.contact_urn.path
+        redacted = self.create_outgoing_msg(self.joe, "redact", status=Msg.STATUS_FAILED)
+        make_log(
+            redacted,
+            url=f"https://example.com/send?to={path}",
+            request=(
+                f"POST /send HTTP/1.1\r\nAuthorization: Bearer {secret}\r\n\r\n"
+                f'{{"to":"{path}","token":"{secret}"}}'
+            ),
+            response=f"HTTP/1.1 400\r\nauthorization: Bearer {secret}\r\n\r\n{path}",
+        )
+        result = listed(redacted, f"id={redacted.id}&error_logs=true")
+        blob = json.dumps(result["error_logs"])
+        self.assertNotIn(secret, blob)
+        self.assertIn("Authorization: ********", result["error_logs"][0]["request"])
+        self.assertIn("authorization: ********", result["error_logs"][0]["response"])
+        self.assertIn(path, blob)
+
+        with override_settings(WHATSAPP_ADMIN_SYSTEM_USER_TOKEN="WA_ADMIN_TOKEN"):
+            token_msg = self.create_outgoing_msg(self.joe, "token", status=Msg.STATUS_FAILED)
+            make_log(
+                token_msg,
+                url="https://example.com/send?access_token=WA_ADMIN_TOKEN",
+                request="POST /send HTTP/1.1\r\n\r\naccess_token=WA_ADMIN_TOKEN",
+                response="WA_ADMIN_TOKEN",
+            )
+            result = listed(token_msg, f"id={token_msg.id}&error_logs=true")
+            self.assertNotIn("WA_ADMIN_TOKEN", json.dumps(result["error_logs"]))
+
+        with AnonymousOrg(self.org):
+            anon_msg = self.create_outgoing_msg(self.joe, "anon", status=Msg.STATUS_FAILED)
+            anon_path = anon_msg.contact_urn.path
+            make_log(
+                anon_msg,
+                url=f"https://example.com/send?to={anon_path}",
+                request=f"POST /send HTTP/1.1\r\nAuthorization: Bearer {secret}\r\n\r\nto={anon_path}",
+                response=f"body {anon_path}",
+            )
+            result = listed(anon_msg, f"id={anon_msg.id}&error_logs=true")
+            blob = json.dumps(result["error_logs"])
+            self.assertNotIn(secret, blob)
+            self.assertNotIn(anon_path, blob)
+
+            permission = Permission.objects.get(content_type__app_label="contacts", codename="contact_break_anon")
+            self.admin.user_permissions.add(permission)
+            result = listed(anon_msg, f"id={anon_msg.id}&error_logs=true")
+            blob = json.dumps(result["error_logs"])
+            self.assertNotIn(secret, blob)
+            self.assertIn(anon_path, blob)
+            self.assertIn("Authorization: ********", result["error_logs"][0]["request"])
+
+        # Another org's logs are not readable, and no parameter selects them.
+        other = self.create_outgoing_msg(self.hans, "other", status=Msg.STATUS_FAILED, channel=self.org2channel)
+        ChannelLog.objects.create(
+            channel=other.channel,
+            msg=other,
+            description="Other Org",
+            is_error=True,
+            method="POST",
+            url="https://example.com/other",
+            request="ORG2-ONLY-MARKER",
+            response="ORG2-ONLY-MARKER",
+            response_status=400,
+            request_time=1,
+        )
+        response = self.fetchJSON(url, "error_logs=true&limit=1000")
+        self.assertNotIn("ORG2-ONLY-MARKER", response.content.decode())
+        self.assertNotIn(other.id, [row["id"] for row in response.json()["results"]])
+
+        # Query count stays the same when the page grows and the qualification mix stays the same.
+        def count_queries(query):
+            with CaptureQueriesContext(connection) as captured:
+                response = self.fetchJSON(url, query)
+            self.assertEqual(response.status_code, 200)
+            return len(captured.captured_queries)
+
+        failed_after = timezone.now()
+        for index in range(4):
+            msg = self.create_outgoing_msg(
+                self.joe,
+                f"failed-page-{index}",
+                status=Msg.STATUS_FAILED,
+                created_on=failed_after + timedelta(seconds=index + 1),
+            )
+            make_log(msg, is_error=True, description="Message Send Error")
+        failed_filter = "error_logs=true&after=%s" % format_datetime(failed_after)
+        self.assertEqual(count_queries(failed_filter + "&limit=1"), count_queries(failed_filter + "&limit=4"))
+
+        delivered_after = failed_after + timedelta(hours=1)
+        for index in range(4):
+            msg = self.create_outgoing_msg(
+                self.joe,
+                f"delivered-page-{index}",
+                status=Msg.STATUS_DELIVERED,
+                created_on=delivered_after + timedelta(seconds=index + 1),
+            )
+            make_log(msg, is_error=False, description="Message Sent")
+        delivered_filter = "error_logs=true&after=%s" % format_datetime(delivered_after)
+        self.assertEqual(count_queries(delivered_filter + "&limit=1"), count_queries(delivered_filter + "&limit=4"))
 
     def test_workspace(self):
         url = reverse("api.v2.workspace")
@@ -4327,6 +5731,34 @@ class APITest(TembaTest):
             },
         )
 
+    @override_settings(**S3_SIGNING_SETTINGS)
+    def test_messages_presigns_s3_attachments(self):
+        self.login(self.admin)
+        msg = self.create_incoming_msg(
+            self.joe,
+            "Photo",
+            attachments=[
+                "image/jpeg:https://media-bucket.s3.amazonaws.com/media/photo.jpg",
+                "image/jpeg:https://example.com/test.jpg",
+                "geo:-35.998287,26.478109",
+            ],
+        )
+
+        response = self.fetchJSON(reverse("api.v2.messages"), f"id={msg.id}")
+        result = response.json()["results"][0]
+
+        signed_url_prefix = "https://media-bucket.s3.sa-east-1.amazonaws.com/media/photo.jpg?"
+        self.assertTrue(result["attachments"][0]["url"].startswith(signed_url_prefix))
+        self.assertIn("X-Amz-Signature=", result["attachments"][0]["url"])
+        self.assertEqual(
+            [
+                {"content_type": "image/jpeg", "url": "https://example.com/test.jpg"},
+                {"content_type": "geo", "url": "-35.998287,26.478109"},
+            ],
+            result["attachments"][1:],
+        )
+        self.assertTrue(result["media"].startswith(f"image/jpeg:{signed_url_prefix}"))
+
     def test_message_actions(self):
         url = reverse("api.v2.message_actions")
         self.assertEndpointAccess(url, fetch_returns=405)
@@ -4606,6 +6038,29 @@ class APITest(TembaTest):
         response = self.postJSON(url, None, {})
         self.assertResponseError(response, "flow", "This field is required.")
 
+        # start a flow with BSUID URN
+        response = self.postJSON(
+            url,
+            None,
+            {"flow": flow.uuid, "urns": ["whatsapp:BR.35029025746744354"]},
+        )
+        self.assertEqual(response.status_code, 201)
+        start_bsuid = flow.starts.get(pk=response.json()["id"])
+        self.assertEqual(["whatsapp:BR.35029025746744354"], start_bsuid.urns)
+        mock_async_start.assert_called_once()
+        mock_async_start.reset_mock()
+
+        response = self.postJSON(
+            url,
+            None,
+            {"flow": flow.uuid, "urns": ["whatsapp:US.ENT.11815799212886844830"]},
+        )
+        self.assertEqual(response.status_code, 201)
+        start_parent_bsuid = flow.starts.get(pk=response.json()["id"])
+        self.assertEqual(["whatsapp:US.ENT.11815799212886844830"], start_parent_bsuid.urns)
+        mock_async_start.assert_called_once()
+        mock_async_start.reset_mock()
+
         # start a flow with the minimum required parameters
         response = self.postJSON(url, None, {"flow": flow.uuid, "contacts": [self.joe.uuid]})
         self.assertEqual(response.status_code, 201)
@@ -4792,7 +6247,7 @@ class APITest(TembaTest):
         response = self.fetchJSON(url, readonly_models={FlowStart})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["next"], None)
-        self.assertResultsById(response, [start4, start3, start2, start1])
+        self.assertResultsById(response, [start4, start3, start2, start1, start_parent_bsuid, start_bsuid])
         self.assertEqual(
             response.json()["results"][1],
             {
@@ -4918,6 +6373,23 @@ class APITest(TembaTest):
         tt.is_active = False
         tt.save()
 
+        # translation on an inactive channel should not be returned by the API
+        inactive_channel = self.create_channel("WA", "Inactive WA", "1111", config={"fb_namespace": "foo_namespace"})
+        TemplateTranslation.get_or_create(
+            inactive_channel,
+            "hello",
+            "spa",
+            "ES",
+            "Hola {{1}}",
+            1,
+            TemplateTranslation.STATUS_APPROVED,
+            "3456",
+            "foo_namespace",
+            "AUTHENTICATION",
+        )
+        inactive_channel.is_active = False
+        inactive_channel.save(update_fields=["is_active"])
+
         # templates on other org to test filtering
         TemplateTranslation.get_or_create(
             self.org2channel,
@@ -4951,6 +6423,12 @@ class APITest(TembaTest):
         resp_json = response.json()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(resp_json["next"], None)
+        self.assertEqual(1, len(resp_json["results"]))
+        self.assertEqual("hello", resp_json["results"][0]["name"])
+        languages = {t["language"] for t in resp_json["results"][0]["translations"]}
+        self.assertEqual({"eng", "fra"}, languages)
+        self.assertNotIn("spa", languages)
+        self.assertNotIn("afr", languages)
 
     def test_classifiers(self):
         url = reverse("api.v2.classifiers")
@@ -5055,6 +6533,35 @@ class APITest(TembaTest):
         self.assertEqual(1, len(resp_json["results"]))
         self.assertEqual("bob@acme.com", resp_json["results"][0]["name"])
 
+        # ticketers with sector_uuid in config (used by wenichats type) — same org
+        sector_uuid_match = "30df650c-f15a-4996-b825-2a35cdc941cc"
+        sector_uuid_other = "bae31477-1a17-4302-9b1a-902f1b22fdce"
+        t5 = Ticketer.create(
+            self.org, self.admin, MailgunType.slug, "sector ticketer", {"sector_uuid": sector_uuid_match}
+        )
+        Ticketer.create(
+            self.org, self.admin, MailgunType.slug, "other sector ticketer", {"sector_uuid": sector_uuid_other}
+        )
+
+        # same sector_uuid but on another org — must not leak across orgs
+        Ticketer.create(
+            self.org2, self.admin, ZendeskType.slug, "org2 sector ticketer", {"sector_uuid": sector_uuid_match}
+        )
+
+        # filter by sector_uuid (not there)
+        response = self.fetchJSON(url, "sector_uuid=11111111-1111-1111-1111-111111111111")
+        resp_json = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(0, len(resp_json["results"]))
+
+        # filter by sector_uuid present — only the matching ticketer on the caller's org
+        response = self.fetchJSON(url, "sector_uuid=" + sector_uuid_match)
+        resp_json = response.json()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(1, len(resp_json["results"]))
+        self.assertEqual(str(t5.uuid), resp_json["results"][0]["uuid"])
+        self.assertEqual("sector ticketer", resp_json["results"][0]["name"])
+
     @patch("temba.mailroom.client.MailroomClient.ticket_close")
     @patch("temba.mailroom.client.MailroomClient.ticket_reopen")
     def test_tickets(self, mock_ticket_reopen, mock_ticket_close):
@@ -5143,6 +6650,45 @@ class APITest(TembaTest):
         resp_json = response.json()
         self.assertEqual(1, len(resp_json["results"]))
 
+        # set known modified_on values to test before/after filters
+        Ticket.objects.filter(id=ticket1.id).update(modified_on=datetime(2021, 1, 1, 10, 0, 0, 0, pytz.UTC))
+        Ticket.objects.filter(id=ticket2.id).update(modified_on=datetime(2021, 6, 1, 10, 0, 0, 0, pytz.UTC))
+        Ticket.objects.filter(id=ticket3.id).update(modified_on=datetime(2021, 12, 1, 10, 0, 0, 0, pytz.UTC))
+        ticket1.refresh_from_db()
+        ticket2.refresh_from_db()
+        ticket3.refresh_from_db()
+
+        def result_uuids(resp):
+            return [r["uuid"] for r in resp.json()["results"]]
+
+        # filter by before
+        response = self.fetchJSON(url, "before=%s" % format_datetime(ticket2.modified_on))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(result_uuids(response), [str(ticket2.uuid), str(ticket1.uuid)])
+
+        # filter by after
+        response = self.fetchJSON(url, "after=%s" % format_datetime(ticket2.modified_on))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(result_uuids(response), [str(ticket3.uuid), str(ticket2.uuid)])
+
+        # filter by before and after combined
+        response = self.fetchJSON(
+            url,
+            "after=%s&before=%s" % (format_datetime(ticket2.modified_on), format_datetime(ticket2.modified_on)),
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(result_uuids(response), [str(ticket2.uuid)])
+
+        # invalid before returns no results
+        response = self.fetchJSON(url, "before=invalid-date")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(0, len(response.json()["results"]))
+
+        # invalid after returns no results
+        response = self.fetchJSON(url, "after=invalid-date")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(0, len(response.json()["results"]))
+
     @mock_mailroom
     def test_ticket_actions(self, mr_mocks):
         url = reverse("api.v2.ticket_actions")
@@ -5193,6 +6739,12 @@ class APITest(TembaTest):
         response = self.postJSON(url, None, {"tickets": [str(ticket1.uuid)], "action": "change_topic"})
         self.assertResponseError(response, "non_field_errors", 'For action "change_topic" you must specify the topic')
 
+        # try to change ticketer without specifying ticketer
+        response = self.postJSON(url, None, {"tickets": [str(ticket1.uuid)], "action": "change_ticketer"})
+        self.assertResponseError(
+            response, "non_field_errors", 'For action "change_ticketer" you must specify the ticketer'
+        )
+
         # assign valid tickets to a user
         response = self.postJSON(
             url,
@@ -5238,6 +6790,75 @@ class APITest(TembaTest):
         self.assertEqual(response.status_code, 204)
         self.assertEqual(sales, ticket1.topic)
         self.assertEqual(sales, ticket2.topic)
+
+        # change ticketer of tickets — works even when the original ticketer was released
+        # seed an external_id on ticket2 so we can verify it is preserved when no external_id is sent
+        ticket2.external_id = "old-room-uuid"
+        ticket2.save(update_fields=("external_id",))
+
+        zendesk_org1 = Ticketer.create(self.org, self.admin, ZendeskType.slug, "Zendesk Sales", {})
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "tickets": [str(ticket1.uuid), str(ticket2.uuid)],
+                "action": "change_ticketer",
+                "ticketer": str(zendesk_org1.uuid),
+            },
+        )
+        ticket1.refresh_from_db()
+        ticket2.refresh_from_db()
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(zendesk_org1, ticket1.ticketer)
+        self.assertEqual(zendesk_org1, ticket2.ticketer)
+        # external_id is preserved when not sent (avoids breaking the link to the external system)
+        self.assertEqual("old-room-uuid", ticket2.external_id)
+
+        # change ticketer while supplying the new ticketer's external_id (e.g. wenichats room UUID)
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "tickets": [str(ticket1.uuid)],
+                "action": "change_ticketer",
+                "ticketer": str(zendesk_org1.uuid),
+                "external_id": "new-room-uuid",
+            },
+        )
+        ticket1.refresh_from_db()
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual("new-room-uuid", ticket1.external_id)
+
+        # an explicit empty external_id clears it (caller asked to drop the link)
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "tickets": [str(ticket2.uuid)],
+                "action": "change_ticketer",
+                "ticketer": str(zendesk_org1.uuid),
+                "external_id": "",
+            },
+        )
+        ticket2.refresh_from_db()
+        self.assertEqual(response.status_code, 204)
+        self.assertIsNone(ticket2.external_id)
+
+        # changing to an inactive ticketer is rejected by the field lookup itself
+        zendesk_org1.is_active = False
+        zendesk_org1.save(update_fields=("is_active",))
+        response = self.postJSON(
+            url,
+            None,
+            {
+                "tickets": [str(ticket1.uuid)],
+                "action": "change_ticketer",
+                "ticketer": str(zendesk_org1.uuid),
+            },
+        )
+        self.assertResponseError(response, "ticketer", f"No such object: {zendesk_org1.uuid}")
+        zendesk_org1.is_active = True
+        zendesk_org1.save(update_fields=("is_active",))
 
         # close tickets
         response = self.postJSON(url, None, {"tickets": [str(ticket1.uuid), str(ticket2.uuid)], "action": "close"})
@@ -5385,6 +7006,822 @@ class APITest(TembaTest):
         response = self.fetchJSON(endpoint_url, "role=caretaker&role=editor")
         resp_json = response.json()
         self.assertEqual(["Editor@nyaruka.com"], [u["email"] for u in resp_json["results"]])
+
+
+class WhatsappBroadcastsMultipartGlueTest(TembaTest):
+    """
+    The API side of multipart broadcasts: what the parser does with oversize requests, and the error for an outage of
+    the media storage. The use case behind it is tested in temba.msgs.usecases.
+    """
+
+    def multipart_request(self, fields: dict, files=(), **extra) -> Request:
+        data = dict(fields)
+        if files:
+            data["files"] = list(files)
+
+        request = APIRequestFactory().post("/api/v2/whatsapp_broadcasts.json", data, format="multipart", **extra)
+        return Request(request, parsers=[BroadcastMultiPartParser()])
+
+    def test_limits(self):
+        self.assertEqual(512 * 1024, MULTIPART_OVERHEAD_BYTES)
+        self.assertEqual(
+            MAX_BROADCAST_FILES_TOTAL_BYTES + settings.DATA_UPLOAD_MAX_MEMORY_SIZE + MULTIPART_OVERHEAD_BYTES,
+            MAX_BROADCAST_MULTIPART_BYTES,
+        )
+
+        # room for the files of a full request and for a payload as large as Django lets it be
+        self.assertGreater(MAX_BROADCAST_MULTIPART_BYTES, 100 * 1024 * 1024 + 2_500_000)
+
+    def test_valid_request_is_parsed(self):
+        jpeg = SimpleUploadedFile("a.jpg", b"jpeg bytes", "image/jpeg")
+        request = self.multipart_request({"payload": '{"msg": {"text": "Hi"}}'}, [jpeg])
+
+        self.assertEqual(['{"msg": {"text": "Hi"}}'], request.POST.getlist("payload"))
+        self.assertEqual(["a.jpg"], [f.name for f in request.FILES.getlist("files")])
+        self.assertEqual(b"jpeg bytes", request.FILES["files"].read())
+
+    def test_content_length_over_the_limit_is_rejected_before_parsing(self):
+        request = self.multipart_request({"payload": "{}"}, CONTENT_LENGTH=str(MAX_BROADCAST_MULTIPART_BYTES + 1))
+
+        with patch("rest_framework.parsers.DjangoMultiPartParser") as django_parser:
+            with self.assertRaises(ParseError) as cm:
+                request.data
+
+        self.assertEqual({"files": ["The request is too large."]}, cm.exception.detail)
+        self.assertEqual(400, cm.exception.status_code)
+
+        # nothing was read from the request
+        django_parser.assert_not_called()
+
+    def test_content_length_at_the_limit_is_parsed(self):
+        # the body is not that large, so what is checked is that the parsing is reached
+        for content_length in (MAX_BROADCAST_MULTIPART_BYTES, 0, "", "not a number"):
+            with self.subTest(content_length=content_length):
+                request = self.multipart_request({"payload": "{}"}, CONTENT_LENGTH=str(content_length))
+
+                with patch("rest_framework.parsers.MultiPartParser.parse", return_value="parsed") as parse:
+                    result = BroadcastMultiPartParser().parse(None, "multipart/form-data", {"request": request})
+
+                self.assertEqual("parsed", result)
+                parse.assert_called_once()
+
+    def test_payload_over_the_memory_limit(self):
+        with override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=100):
+            request = self.multipart_request({"payload": "x" * 200})
+
+            with self.assertRaises(ParseError) as cm:
+                request.data
+
+        self.assertEqual({"payload": ["Payload is too large."]}, cm.exception.detail)
+
+    def test_payload_at_the_memory_limit(self):
+        # Django counts the name of the field and 2 more bytes (as for "&=" in a urlencoded form) against the limit too
+        room = 100 - len("payload") - 2
+
+        with override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=100):
+            request = self.multipart_request({"payload": "x" * room})
+            self.assertEqual(["x" * room], request.POST.getlist("payload"))
+
+            request = self.multipart_request({"payload": "x" * (room + 1)})
+            with self.assertRaises(ParseError):
+                request.data
+
+    def test_files_do_not_count_for_the_memory_limit(self):
+        with override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=100):
+            jpeg = SimpleUploadedFile("a.jpg", b"x" * 5000, "image/jpeg")
+            request = self.multipart_request({"payload": "{}"}, [jpeg])
+
+            self.assertEqual(5000, request.FILES["files"].size)
+
+    def test_too_many_fields(self):
+        with override_settings(DATA_UPLOAD_MAX_NUMBER_FIELDS=2):
+            request = self.multipart_request({"payload": "{}", "a": "1", "b": "2"})
+
+            with self.assertRaises(ParseError) as cm:
+                request.data
+
+        self.assertEqual({"payload": ["The request has too many fields."]}, cm.exception.detail)
+
+    def test_media_storage_unavailable(self):
+        exc = MediaStorageUnavailable()
+
+        self.assertEqual(503, exc.status_code)
+        self.assertEqual("Media storage temporarily unavailable", MEDIA_STORAGE_UNAVAILABLE_MESSAGE)
+        self.assertEqual(MEDIA_STORAGE_UNAVAILABLE_MESSAGE, str(exc.detail))
+
+        # as the API renders it: a generic detail, with nothing about what failed
+        response = temba_exception_handler(exc, {})
+
+        self.assertEqual(503, response.status_code)
+        self.assertEqual({"detail": MEDIA_STORAGE_UNAVAILABLE_MESSAGE}, response.data)
+        self.assertNotIn("Traceback", json.dumps(response.data))
+
+        # even when it was raised because of another error
+        try:
+            try:
+                raise OSError("/secret/path/attachments/1/broadcasts/abc.jpg")
+            except OSError as e:
+                raise MediaStorageUnavailable() from e
+        except MediaStorageUnavailable as e:
+            response = temba_exception_handler(e, {})
+
+        self.assertEqual({"detail": MEDIA_STORAGE_UNAVAILABLE_MESSAGE}, response.data)
+
+
+class WhatsappBroadcastsInlineMediaTest(APIJSONMixin, TembaTest):
+    """
+    Media files sent with a broadcast to POST /api/v2/whatsapp_broadcasts.json as multipart/form-data. S3 is stubbed
+    where the files are saved, and Redis is the real one.
+    """
+
+    PAYLOAD = {"urns": ["whatsapp:5561912345678"], "msg": {"text": "Black Friday"}}
+
+    def setUp(self):
+        super().setUp()
+
+        # this is needed to prevent REST framework from rolling back transaction created around each unit test
+        connection.settings_dict["ATOMIC_REQUESTS"] = False
+
+        self.url = reverse("api.v2.whatsapp_broadcasts") + ".json"
+        self.jpeg = read_test_media("steve.marten.jpg")
+        self.jpeg_sha256 = hashlib.sha256(self.jpeg).hexdigest()
+        self.mp4 = read_test_media("snow.mp4")
+        self.audio = audio_only_mp4_bytes()
+
+        _dedup_redis.cache_clear()
+
+        patcher = patch("temba.mailroom.queue_broadcast")
+        self.queue = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        patcher = patch.object(private_file_storage, "save", return_value="saved")
+        self.save = patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.login(self.admin)
+
+    def tearDown(self):
+        _dedup_redis.cache_clear()
+        connection.settings_dict["ATOMIC_REQUESTS"] = True
+
+        super().tearDown()
+
+    def key(self, org, sha256: str, extension: str) -> str:
+        return f"attachments/{org.id}/broadcasts/{sha256}.{extension}"
+
+    def attachment(self, org, sha256: str, mime: str, extension: str) -> str:
+        return f"{mime}:{settings.STORAGE_URL}/{self.key(org, sha256, extension)}"
+
+    def jpeg_attachment(self, org=None) -> str:
+        return self.attachment(org or self.org, self.jpeg_sha256, "image/jpeg", "jpg")
+
+    def upload(self, data: bytes, name: str = "file.bin", content_type: str = "application/octet-stream"):
+        return SimpleUploadedFile(name, data, content_type)
+
+    def post_form(self, fields: dict, **extra):
+        return self.client.post(self.url, fields, HTTP_X_FORWARDED_HTTPS="https", **extra)
+
+    def post_multipart(self, payload=None, files=(), **extra):
+        """
+        Posts the payload (a dict, or text as it is) and files, each file as bytes or as an upload
+        """
+        payload = self.PAYLOAD if payload is None else payload
+        fields = {"payload": payload if isinstance(payload, str) else json.dumps(payload)}
+        if files:
+            fields["files"] = [f if isinstance(f, SimpleUploadedFile) else self.upload(f) for f in files]
+
+        return self.post_form(fields, **extra)
+
+    def spy_serializers(self):
+        """
+        Patches is_valid of the broadcast serializer, and of the ones that extend it, to record their class
+        """
+        seen = []
+        original = WhatsappBroadcastWriteSerializer.is_valid
+
+        def is_valid(serializer, *args, **kwargs):
+            seen.append(type(serializer))
+            return original(serializer, *args, **kwargs)
+
+        patcher = patch.object(WhatsappBroadcastWriteSerializer, "is_valid", autospec=True, side_effect=is_valid)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return seen
+
+    def last_broadcast(self) -> Broadcast:
+        return Broadcast.objects.order_by("-id").first()
+
+    # --- US1: one image in a single request (AC-1, AC-2)
+
+    def test_json_request_is_unchanged(self):
+        seen = self.spy_serializers()
+
+        response = self.postJSON(reverse("api.v2.whatsapp_broadcasts"), None, self.PAYLOAD)
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([WhatsappBroadcastWriteSerializer], seen)
+        self.assertEqual({"text": "Black Friday"}, response.json()["metadata"])
+        self.assertEqual({"text": "Black Friday"}, self.last_broadcast().metadata)
+        self.assertEqual(["whatsapp:5561912345678"], response.json()["urns"])
+
+        # nothing is stored or looked up for JSON
+        self.save.assert_not_called()
+        self.assertEqual([], _dedup_redis().keys("broadcast_media:*"))
+        self.queue.assert_called_once_with(self.last_broadcast())
+
+    def test_single_image(self):
+        seen = self.spy_serializers()
+
+        response = self.post_multipart(files=[self.upload(self.jpeg, "promo.jpg", "image/jpeg")])
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([api_serializers.WhatsappBroadcastWithMediaWriteSerializer], seen)
+
+        expected = self.jpeg_attachment()
+        self.assertEqual(
+            f"image/jpeg:{settings.STORAGE_URL}/attachments/{self.org.id}/broadcasts/{self.jpeg_sha256}.jpg", expected
+        )
+        self.assertEqual({"text": "Black Friday", "attachments": [expected]}, response.json()["metadata"])
+        self.assertEqual({"text": "Black Friday", "attachments": [expected]}, self.last_broadcast().metadata)
+
+        # the stored URL is the canonical one, which Courier signs when it sends
+        self.assertNotIn("X-Amz-", expected)
+        self.assertNotIn("?", expected)
+
+        # the file went to the bucket under that key, as the type it is
+        self.save.assert_called_once()
+        key, file = self.save.call_args.args
+        self.assertEqual(self.key(self.org, self.jpeg_sha256, "jpg"), key)
+        self.assertEqual("image/jpeg", file.content_type)
+        self.queue.assert_called_once_with(self.last_broadcast())
+
+    def test_client_type_and_name_are_ignored(self):
+        response = self.post_multipart(files=[self.upload(self.jpeg, "photo.bin", "application/octet-stream")])
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([self.jpeg_attachment()], response.json()["metadata"]["attachments"])
+
+        key, file = self.save.call_args.args
+        self.assertTrue(key.endswith(f"/{self.jpeg_sha256}.jpg"))
+        self.assertEqual("image/jpeg", file.content_type)
+
+        # and one that claims to be something else
+        self.save.reset_mock()
+        response = self.post_multipart(files=[self.upload(self.mp4, "photo.jpg", "image/jpeg")])
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual("video/mp4", response.json()["metadata"]["attachments"][0].split(":")[0])
+        self.assertTrue(response.json()["metadata"]["attachments"][0].endswith(".mp4"))
+
+    def test_template_header_uses_the_first_file(self):
+        template = Template.objects.create(name="Template1", uuid="0ca51332-8c61-49a0-a4a8-c52c0bf57729", org=self.org)
+        payload = {
+            "urns": ["whatsapp:5561912345678"],
+            "msg": {"template": {"uuid": template.uuid}, "text": "Send a message"},
+        }
+
+        response = self.post_multipart(payload, files=[self.jpeg])
+
+        self.assertEqual(201, response.status_code)
+        metadata = self.last_broadcast().metadata
+        self.assertEqual([self.jpeg_attachment()], metadata["attachments"])
+        self.assertEqual(template.uuid, metadata["template"]["uuid"])
+
+    def test_multipart_without_files_is_like_json(self):
+        json_response = self.postJSON(reverse("api.v2.whatsapp_broadcasts"), None, self.PAYLOAD)
+        self.assertEqual(201, json_response.status_code)
+
+        seen = self.spy_serializers()
+        response = self.post_multipart()
+
+        # the same broadcast, made by the serializer of multipart requests
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([api_serializers.WhatsappBroadcastWithMediaWriteSerializer], seen)
+        self.assertEqual(json_response.json()["metadata"], response.json()["metadata"])
+        self.assertEqual(json_response.json()["urns"], response.json()["urns"])
+        self.assertEqual({"text": "Black Friday"}, response.json()["metadata"])
+
+        self.save.assert_not_called()
+        self.assertEqual([], _dedup_redis().keys("broadcast_media:*"))
+
+    # --- US1: who may send (AC-8, public endpoint)
+
+    def test_api_key(self):
+        token = APIToken.get_or_create(self.org, self.admin, Group.objects.get(name="Administrators"))
+        self.client.logout()
+
+        response = self.post_multipart(files=[self.jpeg], HTTP_AUTHORIZATION=f"Token {token.key}")
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([self.jpeg_attachment()], response.json()["metadata"]["attachments"])
+        self.save.assert_called_once()
+
+    @patch("temba.api.auth.jwt.settings")
+    @patch("temba.api.auth.jwt.jwt.decode")
+    def test_jwt_with_project_claims(self, mock_decode, mock_settings):
+        mock_settings.JWT_PUBLIC_KEY = "dummy"
+        mock_decode.return_value = {"project_uuid": str(self.org.proj_uuid)}
+        self.client.logout()
+
+        response = self.post_multipart(files=[self.jpeg], HTTP_AUTHORIZATION="Bearer token")
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([self.jpeg_attachment()], response.json()["metadata"]["attachments"])
+        self.save.assert_called_once()
+
+        # the org is the one in the token
+        self.assertEqual(self.org, self.last_broadcast().org)
+
+    def test_unauthenticated_and_not_allowed_are_as_for_json(self):
+        json_url = reverse("api.v2.whatsapp_broadcasts")
+
+        # no credentials
+        self.client.logout()
+        json_response = self.postJSON(json_url, None, self.PAYLOAD)
+        response = self.post_multipart(files=[self.jpeg])
+        self.assertEqual(403, json_response.status_code)
+        self.assertEqual(json_response.status_code, response.status_code)
+        self.assertEqual(json_response.json(), response.json())
+
+        # a token that is not valid
+        json_response = self.postJSON(json_url, None, self.PAYLOAD, HTTP_AUTHORIZATION="Token 1234567890")
+        response = self.post_multipart(files=[self.jpeg], HTTP_AUTHORIZATION="Token 1234567890")
+        self.assertEqual(403, json_response.status_code)
+        self.assertEqual(json_response.json(), response.json())
+
+        # a user who may not send broadcasts
+        self.login(self.user)
+        json_response = self.postJSON(json_url, None, self.PAYLOAD)
+        response = self.post_multipart(files=[self.jpeg])
+        self.assertEqual(403, json_response.status_code)
+        self.assertEqual(json_response.json(), response.json())
+
+        self.save.assert_not_called()
+        self.assertEqual(0, Broadcast.objects.count())
+
+    # --- US2: order (AC-3)
+
+    def test_files_go_after_the_urls_in_the_payload(self):
+        payload = {
+            "urns": ["whatsapp:5561912345678"],
+            "msg": {
+                "text": "Hi",
+                "attachments": ["image/png:https://example.com/a.png", "application/pdf:https://example.com/b.pdf"],
+            },
+        }
+
+        response = self.post_multipart(payload, files=[self.jpeg, self.mp4, self.audio])
+
+        self.assertEqual(201, response.status_code)
+        attachments = response.json()["metadata"]["attachments"]
+        self.assertEqual(
+            [
+                "image/png:https://example.com/a.png",
+                "application/pdf:https://example.com/b.pdf",
+                self.jpeg_attachment(),
+                self.attachment(self.org, hashlib.sha256(self.mp4).hexdigest(), "video/mp4", "mp4"),
+                self.attachment(self.org, hashlib.sha256(self.audio).hexdigest(), "audio/mp4", "m4a"),
+            ],
+            attachments,
+        )
+
+        # in the same order in the stored broadcast
+        self.assertEqual(attachments, self.last_broadcast().metadata["attachments"])
+        self.assertEqual(3, self.save.call_count)
+
+    def test_same_file_twice_in_one_request(self):
+        response = self.post_multipart(files=[self.jpeg, self.mp4, self.jpeg])
+
+        self.assertEqual(201, response.status_code)
+        attachments = response.json()["metadata"]["attachments"]
+        self.assertEqual(3, len(attachments))
+        self.assertEqual(attachments[0], attachments[2])
+        self.assertNotEqual(attachments[0], attachments[1])
+
+        # each content is stored once
+        self.assertEqual(
+            [
+                self.key(self.org, self.jpeg_sha256, "jpg"),
+                self.key(self.org, hashlib.sha256(self.mp4).hexdigest(), "mp4"),
+            ],
+            [c.args[0] for c in self.save.call_args_list],
+        )
+
+    # --- US3: the same file again (AC-4)
+
+    def test_same_file_in_two_requests_is_stored_once(self):
+        first = self.post_multipart(files=[self.jpeg])
+        second = self.post_multipart(files=[self.jpeg])
+
+        self.assertEqual(201, first.status_code)
+        self.assertEqual(201, second.status_code)
+        self.save.assert_called_once()
+
+        # two broadcasts that share the file
+        self.assertNotEqual(first.json()["id"], second.json()["id"])
+        self.assertEqual([self.jpeg_attachment()], first.json()["metadata"]["attachments"])
+        self.assertEqual(first.json()["metadata"]["attachments"], second.json()["metadata"]["attachments"])
+
+        # and an entry that expires, which is what made the second one skip the upload
+        cache_key = f"broadcast_media:{self.org.id}:{self.jpeg_sha256}"
+        self.assertEqual(self.jpeg_attachment().encode(), _dedup_redis().get(cache_key))
+        self.assertAlmostEqual(BROADCAST_MEDIA_DEDUP_TTL_SECONDS, _dedup_redis().ttl(cache_key), delta=10)
+
+    def test_same_file_for_another_org_is_stored_again(self):
+        self.assertEqual(201, self.post_multipart(files=[self.jpeg]).status_code)
+
+        token = APIToken.get_or_create(self.org2, self.admin2, Group.objects.get(name="Administrators"))
+        self.client.logout()
+        response = self.post_multipart(files=[self.jpeg], HTTP_AUTHORIZATION=f"Token {token.key}")
+
+        self.assertEqual(201, response.status_code)
+        self.assertEqual([self.jpeg_attachment(self.org2)], response.json()["metadata"]["attachments"])
+
+        # under its own prefix, and with its own entry
+        self.assertEqual(2, self.save.call_count)
+        self.assertEqual(self.key(self.org2, self.jpeg_sha256, "jpg"), self.save.call_args.args[0])
+        self.assertIsNotNone(_dedup_redis().get(f"broadcast_media:{self.org.id}:{self.jpeg_sha256}"))
+        self.assertIsNotNone(_dedup_redis().get(f"broadcast_media:{self.org2.id}:{self.jpeg_sha256}"))
+
+    # --- US5: invalid requests (AC-5)
+
+    def test_rejections(self):
+        no_recipients = {"msg": {"text": "Hi"}}
+        too_large_message = "File is too large for {}: the limit is {}."
+
+        def padded(data: bytes, size: int) -> bytes:
+            return data + b"\x00" * (size - len(data))
+
+        # a payload of its own for the cases that need one
+        cases = [
+            ("payload missing", {"files": [self.upload(self.jpeg)]}, {"payload": ["This field is required."]}),
+            (
+                "payload twice",
+                {"payload": ["{}", "{}"], "files": [self.upload(self.jpeg)]},
+                {"payload": ["Only one payload field is accepted."]},
+            ),
+            (
+                "payload not json",
+                {"payload": "{not json", "files": [self.upload(self.jpeg)]},
+                {"payload": ["Payload must be valid JSON."]},
+            ),
+            (
+                "payload is an array",
+                {"payload": json.dumps([self.PAYLOAD]), "files": [self.upload(self.jpeg)]},
+                {"payload": ["Payload must be a JSON object."]},
+            ),
+            (
+                "payload fails today's rules",
+                {"payload": json.dumps(no_recipients), "files": [self.upload(self.jpeg)]},
+                {"payload": {"non_field_errors": ["Must provide either urns, contacts or groups"]}},
+            ),
+            (
+                "payload without msg",
+                {"payload": json.dumps({"urns": ["whatsapp:5561912345678"]}), "files": [self.upload(self.jpeg)]},
+                {"payload": {"msg": ["This field is required."]}},
+            ),
+            (
+                "attachments is not a list",
+                {
+                    "payload": json.dumps({"urns": ["whatsapp:5561912345678"], "msg": {"attachments": "x"}}),
+                    "files": [self.upload(self.jpeg)],
+                },
+                {"payload": {"msg": {"attachments": ["Expected a list of items."]}}},
+            ),
+            (
+                "unknown field",
+                {"payload": json.dumps(self.PAYLOAD), "file": self.upload(self.jpeg)},
+                {"payload": ["Unexpected field 'file'. Only 'payload' and 'files' are accepted."]},
+            ),
+            (
+                "empty file",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(b"")]},
+                {"files": {"0": ["The submitted file is empty."]}},
+            ),
+            (
+                "gif",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(self.jpeg), self.upload(GIF_BYTES)]},
+                {"files": {"1": ["Unsupported file type: image/gif."]}},
+            ),
+            (
+                "html",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(b"<!DOCTYPE html><html>hi</html>")]},
+                {"files": {"0": ["Unsupported file type: text/html."]}},
+            ),
+            (
+                "wav",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(read_test_media("allo.wav"))]},
+                {"files": {"0": ["Unsupported file type: audio/x-wav."]}},
+            ),
+            (
+                "6 MB jpeg",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(padded(self.jpeg, 6 * 1024 * 1024))]},
+                {"files": {"0": [too_large_message.format("image/jpeg", "5 MiB")]}},
+            ),
+            (
+                "17 MB mp4",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(padded(self.mp4, 17 * 1024 * 1024))]},
+                {"files": {"0": [too_large_message.format("video/mp4", "16 MiB")]}},
+            ),
+            (
+                "11 files",
+                {"payload": json.dumps(self.PAYLOAD), "files": [self.upload(self.jpeg) for _ in range(11)]},
+                {"files": {"10": ["At most 10 files can be sent."]}},
+            ),
+        ]
+
+        for name, form, expected in cases:
+            with self.subTest(name):
+                response = self.post_form(form)
+
+                self.assertEqual(400, response.status_code, response.content)
+                self.assertEqual(expected, response.json())
+                self.save.assert_not_called()
+                self.assertEqual(0, Broadcast.objects.count())
+                self.assertEqual([], _dedup_redis().keys("broadcast_media:*"))
+                self.queue.assert_not_called()
+
+        # one more with each of the errors in the request
+        response = self.post_multipart(
+            "{broken", files=[self.upload(GIF_BYTES), self.upload(self.jpeg), self.upload(b"")]
+        )
+        self.assertEqual(
+            {
+                "payload": ["Payload must be valid JSON."],
+                "files": {"0": ["Unsupported file type: image/gif."], "2": ["The submitted file is empty."]},
+            },
+            response.json(),
+        )
+
+    def test_a_document_over_its_limit(self):
+        pdf = b"%PDF-1.4\n" + b"\x00" * 2000
+
+        # at the real limit it would take a hundred megabytes, so this one has a small limit
+        small = AllowedMedia("document", "pdf", 2048)
+        with patch.dict(ALLOWED_BROADCAST_MEDIA, {"application/pdf": small}):
+            response = self.post_multipart(files=[pdf + b"\x00" * 100])
+            self.assertEqual(400, response.status_code)
+            self.assertEqual(
+                {"files": {"0": ["File is too large for application/pdf: the limit is 2 KiB."]}}, response.json()
+            )
+            self.save.assert_not_called()
+            self.assertEqual(0, Broadcast.objects.count())
+
+            # the limit itself is allowed
+            response = self.post_multipart(files=[pdf + b"\x00" * 39])
+            self.assertEqual(201, response.status_code)
+            self.assertEqual(1, Broadcast.objects.count())
+
+        self.assertEqual(100 * 1024 * 1024, ALLOWED_BROADCAST_MEDIA["application/pdf"].max_bytes)
+
+    def test_files_over_the_total(self):
+        # the real total is a hundred megabytes, so this one is small
+        with patch("temba.msgs.usecases.broadcast_media.MAX_BROADCAST_FILES_TOTAL_BYTES", 10 * 1024):
+            # each is under the limit, and the two together are not
+            self.assertLess(len(self.jpeg), 10 * 1024)
+            self.assertGreater(2 * len(self.jpeg), 10 * 1024)
+
+            response = self.post_multipart(files=[self.jpeg, self.jpeg])
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual({"files": {"1": ["The files add up to more than 10 KiB."]}}, response.json())
+        self.save.assert_not_called()
+        self.assertEqual(0, Broadcast.objects.count())
+
+    def test_request_larger_than_any_valid_one(self):
+        response = self.post_multipart(files=[self.jpeg], CONTENT_LENGTH=str(MAX_BROADCAST_MULTIPART_BYTES + 1))
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual({"files": ["The request is too large."]}, response.json())
+        self.save.assert_not_called()
+        self.assertEqual(0, Broadcast.objects.count())
+
+    def test_payload_larger_than_a_form_field_may_be(self):
+        with override_settings(DATA_UPLOAD_MAX_MEMORY_SIZE=2000):
+            response = self.post_multipart({"urns": ["whatsapp:1"], "msg": {"text": "x" * 3000}}, files=[self.jpeg])
+
+        self.assertEqual(400, response.status_code)
+        self.assertEqual({"payload": ["Payload is too large."]}, response.json())
+        self.save.assert_not_called()
+        self.assertEqual(0, Broadcast.objects.count())
+
+    # --- US5: outages of S3 and Redis (AC-6, AC-9)
+
+    def assertMediaStorageUnavailable(self, response, events, stage: str, secrets: list[str]):
+        self.assertEqual(503, response.status_code)
+        self.assertEqual({"detail": MEDIA_STORAGE_UNAVAILABLE_MESSAGE}, response.json())
+        self.assertNotIn(b"Traceback", response.content)
+        self.assertEqual(0, Broadcast.objects.count())
+        self.queue.assert_not_called()
+
+        # one event, tagged with who and where
+        self.assertEqual(1, len(events))
+        tags = {k: str(v) for k, v in events[0]["tags"].items()}
+        self.assertEqual(
+            {
+                "org_id": str(self.org.id),
+                "project_uuid": str(self.org.proj_uuid),
+                "user_id": str(self.admin.id),
+                "correlation_id": "req-123",
+                "media_stage": stage,
+            },
+            {k: v for k, v in tags.items() if k != "media_cause"},
+        )
+
+        # and with nothing of the request, whichever way it got in
+        report = json.dumps(events[0])
+        for secret in secrets:
+            self.assertNotIn(secret, report)
+        self.assertNotIn("amazonaws", report)
+        self.assertNotIn("Black Friday", report)
+
+    def secrets(self) -> list[str]:
+        return [
+            "secret-photo.jpg",
+            self.jpeg_sha256,
+            self.key(self.org, self.jpeg_sha256, "jpg"),
+            self.jpeg_attachment(),
+        ]
+
+    def post_with_secrets(self):
+        return self.post_multipart(
+            files=[self.upload(self.jpeg, "secret-photo.jpg", "image/jpeg")], HTTP_X_REQUEST_ID="req-123"
+        )
+
+    def test_s3_failures(self):
+        url = f"https://bucket.s3.amazonaws.com/{self.key(self.org, self.jpeg_sha256, 'jpg')}"
+        errors = [
+            ClientError({"Error": {"Code": "AccessDenied", "Message": f"no access to {url}"}}, "PutObject"),
+            S3UploadFailedError(f"Failed to upload secret-photo.jpg to {url}"),
+            ReadTimeoutError(endpoint_url=url),
+            ConnectTimeoutError(endpoint_url=url),
+            OSError(f"cannot write secret-photo.jpg {url}"),
+        ]
+
+        for error in errors:
+            with self.subTest(type(error).__name__):
+                self.save.reset_mock()
+                self.save.side_effect = error
+                _dedup_redis().delete(f"broadcast_media:{self.org.id}:{self.jpeg_sha256}")
+
+                with capture_sentry_events() as events:
+                    response = self.post_with_secrets()
+
+                self.assertMediaStorageUnavailable(response, events, "upload", self.secrets())
+                self.save.assert_called_once()
+
+                # nothing says the file is stored
+                self.assertEqual([], _dedup_redis().keys("broadcast_media:*"))
+
+        # and once S3 is back, the same request works
+        self.save.side_effect = None
+        response = self.post_with_secrets()
+        self.assertEqual(201, response.status_code)
+
+    def test_redis_failures(self):
+        url = f"https://bucket.s3.amazonaws.com/{self.key(self.org, self.jpeg_sha256, 'jpg')}"
+
+        for command, stage, saves in (("get", "dedup_lookup", 0), ("set", "dedup_record", 1)):
+            for error in (
+                RedisConnectionError(f"Error connecting for secret-photo.jpg {url}"),
+                RedisTimeoutError("Timeout reading from socket"),
+            ):
+                with self.subTest(f"{command} {type(error).__name__}"):
+                    self.save.reset_mock()
+
+                    with patch.object(_dedup_redis(), command, side_effect=error):
+                        with capture_sentry_events() as events:
+                            response = self.post_with_secrets()
+
+                    self.assertMediaStorageUnavailable(response, events, stage, self.secrets())
+
+                    # when the lookup fails nothing is uploaded, and when the record fails the file is already stored
+                    self.assertEqual(saves, self.save.call_count)
+
+    def test_sentry_is_scrubbed_for_multipart_requests_only(self):
+        # whatever Sentry reports while a multipart request is handled has no body and no frame variables
+        target = "temba.api.v2.broadcast_media.scrub_events_for_current_request"
+
+        with patch(target) as scrub:
+            self.assertEqual(201, self.postJSON(reverse("api.v2.whatsapp_broadcasts"), None, self.PAYLOAD).status_code)
+            scrub.assert_not_called()
+
+            self.assertEqual(201, self.post_multipart(files=[self.jpeg]).status_code)
+            scrub.assert_called_once_with()
+
+            # also when the request is rejected
+            scrub.reset_mock()
+            self.assertEqual(400, self.post_multipart("{broken", files=[self.jpeg]).status_code)
+            scrub.assert_called_once_with()
+
+
+class WhatsappBroadcastsMediaDocsTest(APIJSONMixin, TembaTest):
+    """
+    The documentation of the endpoint, in its docstring and in the API explorer, describes the multipart variant
+    """
+
+    def explorer_fields(self) -> dict:
+        explorer = WhatsappBroadcastsEndpoint.get_write_explorer()
+        return {field["name"]: field for field in explorer["fields"]}
+
+    def test_explorer_lists_the_files(self):
+        fields = self.explorer_fields()
+
+        # the fields that were there are still there
+        for name in ("urns", "contacts", "groups", "trigger_flow_uuid", "msg"):
+            self.assertIn(name, fields)
+
+        self.assertIn("files", fields)
+        files = fields["files"]
+        self.assertFalse(files["required"])
+        self.assertIn("multipart/form-data", files["help"])
+        self.assertIn("payload", files["help"])
+        self.assertIn("10", files["help"])
+        self.assertIn("explorer sends JSON", files["help"])
+
+        # and attachments say where the files go
+        attachments = {f["name"]: f for f in fields["msg"]["fields"]}["attachments"]
+        self.assertIn('["image/png:https://example.com/image.png"]', attachments["help"])
+        self.assertIn("files", attachments["help"])
+        self.assertIn("after", attachments["help"])
+
+    def test_docstring_describes_the_multipart_variant(self):
+        doc = WhatsappBroadcastsEndpoint.__doc__
+
+        self.assertIn("Sending media files", doc)
+        self.assertIn("multipart/form-data", doc)
+
+        # the shape of the request
+        self.assertIn("payload", doc)
+        self.assertIn("files", doc)
+        self.assertIn("at most 10 files", doc)
+
+        # the order, which matters for templates and carousels
+        self.assertIn("in the order", doc)
+        self.assertIn("after", doc)
+        self.assertIn("attachments[0]", doc)
+
+        # the types and their sizes
+        for text in (
+            "image/jpeg",
+            "image/png",
+            "image/webp",
+            "video/mp4",
+            "video/3gpp",
+            "audio/aac",
+            "audio/amr",
+            "audio/mpeg",
+            "audio/mp4",
+            "audio/ogg",
+            "application/pdf",
+            "text/plain",
+            "5 MiB",
+            "500 KiB",
+            "16 MiB",
+            "100 MiB",
+        ):
+            self.assertIn(text, doc)
+
+        # that the type is that of the bytes, and where the files are stored
+        self.assertIn("detected from the bytes", doc)
+        self.assertIn("unsigned", doc)
+
+        # errors, and an example
+        for status in ("400", "503"):
+            self.assertIn(status, doc)
+        self.assertIn("curl", doc)
+        self.assertIn("-F", doc)
+        self.assertIn("files=@", doc)
+
+    def test_limits_in_the_docs_are_the_ones_in_the_code(self):
+        doc = WhatsappBroadcastsEndpoint.__doc__
+
+        self.assertIn(f"at most {MAX_BROADCAST_FILES} files", doc)
+        self.assertEqual(10, MAX_BROADCAST_FILES)
+        self.assertEqual("5 MiB", f"{MAX_IMAGE_BYTES // (1024 * 1024)} MiB")
+        self.assertEqual("500 KiB", f"{MAX_STICKER_BYTES // 1024} KiB")
+        self.assertEqual("16 MiB", f"{MAX_VIDEO_BYTES // (1024 * 1024)} MiB")
+        self.assertEqual("16 MiB", f"{MAX_AUDIO_BYTES // (1024 * 1024)} MiB")
+        self.assertEqual("100 MiB", f"{MAX_DOCUMENT_BYTES // (1024 * 1024)} MiB")
+        self.assertEqual("100 MiB", f"{MAX_BROADCAST_FILES_TOTAL_BYTES // (1024 * 1024)} MiB")
+
+        # every type that is accepted is in the docs
+        for mime in ALLOWED_BROADCAST_MEDIA:
+            if not mime.startswith("application/vnd."):
+                self.assertIn(mime, doc)
+
+    def test_docs_page_renders(self):
+        self.login(self.admin)
+
+        response = self.fetchHTML(reverse("api.v2.whatsapp_broadcasts"))
+
+        self.assertEqual(200, response.status_code)
+        self.assertContains(response, "multipart/form-data")
+        self.assertContains(response, "Sending media files")
+
+        # and the explorer page that lists the fields
+        response = self.client.get(reverse("api.v2.explorer"), HTTP_X_FORWARDED_HTTPS="https")
+        self.assertEqual(200, response.status_code)
 
 
 class ExternalServicesEndpointTestCase(TembaTest):
@@ -5913,6 +8350,78 @@ class ContactsTemplatesEndpointTest(TembaTest):
         response = self.client.get(url, data={"contact": contact1.uuid})
 
         self.assertEqual(response.status_code, 200)
+
+
+class ContactsTemplatesEndpointNewTest(TembaTest):
+    def _create_contact_with_template_msg(self, name, template_name="template_test", is_active=True):
+        """Helper to create a contact with a template message."""
+        contact = self.create_contact(name=name, org=self.org, user=self.user)
+        if not is_active:
+            contact.is_active = False
+            contact.save(update_fields=["is_active"])
+
+        metadata = {
+            "templating": {
+                "template": {"uuid": "44019537-9afe-4898-9626-a5c724d169ef", "name": template_name},
+                "language": "por",
+                "country": "PT",
+                "variables": ["123"],
+                "namespace": "",
+            },
+            "text_language": "pt-BR",
+        }
+        Msg.objects.create(
+            org=self.org,
+            direction="O",
+            contact=contact,
+            contact_urn=None,
+            text="Hello",
+            channel=self.channel,
+            topup_id=None,
+            status="S",
+            msg_type="",
+            attachments=None,
+            visibility="V",
+            external_id=None,
+            high_priority=None,
+            created_on=timezone.now(),
+            sent_on=timezone.now(),
+            broadcast=None,
+            metadata=metadata,
+            next_attempt=None,
+            template=template_name,
+        )
+        return contact
+
+    def test_get_queryset_returns_active_contacts_for_org(self):
+        """get_queryset returns only active contacts belonging to the org."""
+        contact_active = self._create_contact_with_template_msg("Active")
+        self._create_contact_with_template_msg("Inactive", is_active=False)
+
+        ContactsTemplatesEndpointNew.permission_classes = []
+        self.client.force_login(self.user)
+        url = reverse("api.v2.contact_templates_new") + ".json"
+
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+
+        result_uuids = [r["uuid"] for r in response.json()["results"]]
+        self.assertIn(str(contact_active.uuid), result_uuids)
+
+    def test_filter_queryset_by_contact(self):
+        """filter_queryset filters by contact UUID when param is provided."""
+        contact1 = self._create_contact_with_template_msg("Contact1")
+        self._create_contact_with_template_msg("Contact2")
+
+        ContactsTemplatesEndpointNew.permission_classes = []
+        self.client.force_login(self.user)
+        url = reverse("api.v2.contact_templates_new") + ".json"
+
+        response = self.client.get(url, data={"contact": str(contact1.uuid)})
+        self.assertEqual(response.status_code, 200)
+
+        result_uuids = [r["uuid"] for r in response.json()["results"]]
+        self.assertEqual(result_uuids, [str(contact1.uuid)])
 
 
 class FilterTemplatesEndpointTest(TembaTest):
@@ -6586,7 +9095,7 @@ class EventsV2EndpointTest(APITest):
         self.assertEqual(call_kwargs["date_end"], "2025-10-08T23:59:59Z")
 
 
-class EventsGroupByCountEndpointTest(APITest):
+class EventsGroupByCountEndpointTest(APIJSONMixin, TembaTest):
     @patch("temba.api.v2.services.events.fetch_event_counts_for_org")
     def test_events_group_by_count_endpoint(self, mock_fetch_event_counts_for_org):
         url = reverse("api.v2.events_group_by")
@@ -6712,6 +9221,52 @@ class EventsGroupByCountEndpointTest(APITest):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), [{"key_int": 123, "key_bool": False, "key_none": None}])
+
+
+class EventsHealthCheckEndpointTest(APITest):
+    @patch("temba.api.v2.views.dl_get_events")
+    def test_health_check_success(self, mock_dl_get_events):
+        """Test successful health check"""
+        url = reverse("api.v2.events_healthcheck")
+        project_id = "123e4567-e89b-12d3-a456-426614174000"
+
+        mock_dl_get_events.return_value = []
+
+        with patch.dict("os.environ", {"EVENTS_HEALTH_CHECK_PROJECT_UUID": project_id}):
+            response = self.fetchJSON(url)
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["status"], "healthy")
+        self.assertEqual(data["message"], "get_events service is operational")
+
+        # Verify that dl_get_events was called with correct parameters
+        mock_dl_get_events.assert_called_once()
+        call_kwargs = mock_dl_get_events.call_args[1]
+        self.assertEqual(call_kwargs["project"], project_id)
+        self.assertIn("date_start", call_kwargs)
+        self.assertIn("date_end", call_kwargs)
+        self.assertEqual(call_kwargs["limit"], 1)
+        # Verify date format (should end with Z)
+        self.assertTrue(call_kwargs["date_start"].endswith("Z"))
+        self.assertTrue(call_kwargs["date_end"].endswith("Z"))
+
+    @patch("temba.api.v2.views.dl_get_events")
+    def test_health_check_service_error(self, mock_dl_get_events):
+        """Test health check when dl_get_events raises an exception"""
+        url = reverse("api.v2.events_healthcheck")
+        project_id = "123e4567-e89b-12d3-a456-426614174000"
+
+        # Make dl_get_events raise an exception
+        mock_dl_get_events.side_effect = Exception("Service unavailable")
+
+        with patch.dict("os.environ", {"EVENTS_HEALTH_CHECK_PROJECT_UUID": project_id}):
+            response = self.fetchJSON(url)
+
+        self.assertEqual(response.status_code, 503)
+        data = response.json()
+        self.assertEqual(data["status"], "error")
+        self.assertIn("Service unavailable", data["message"])
 
 
 class EventsServiceTest(APITest):

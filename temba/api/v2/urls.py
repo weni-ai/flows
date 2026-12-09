@@ -3,6 +3,7 @@ from rest_framework.urlpatterns import format_suffix_patterns
 from django.conf.urls import url
 from django.urls import include, path
 
+from temba.api.v2 import weni_authz_patches  # noqa: F401  — patch weni OrgViewSet / ticketer queues
 from temba.api.v2.elasticsearch.views import ContactsElasticSearchEndpoint
 from temba.api.v2.flows.views import InternalFlowsAPIView
 from temba.api.v2.projects.views import (
@@ -14,6 +15,7 @@ from temba.api.v2.projects.views import (
 from temba.api.v2.templates.views import TemplateByIdEndpoint, TemplatesTranslationsEndpoint
 
 from .billing.views import BillingPricingEndpoint
+from .broadcasts_statistics.views import BroadcastsStatisticsEndpoint
 from .flows.urls import urlpatterns as flows_urlpatterns
 from .internals.urls import urlpatterns as internals_urlpatterns
 from .views import (
@@ -34,6 +36,7 @@ from .views import (
     DefinitionsEndpoint,
     EventsEndpoint,
     EventsGroupByCountEndpoint,
+    EventsHealthCheckEndpoint,
     EventsV2Endpoint,
     ExplorerView,
     ExternalServicesEndpoint,
@@ -78,6 +81,7 @@ urlpatterns = [
     url(r"^boundaries$", BoundariesEndpoint.as_view(), name="api.v2.boundaries"),
     url(r"^broadcasts$", BroadcastsEndpoint.as_view(), name="api.v2.broadcasts"),
     url(r"^whatsapp_broadcasts$", WhatsappBroadcastsEndpoint.as_view(), name="api.v2.whatsapp_broadcasts"),
+    url(r"^broadcasts_statistics$", BroadcastsStatisticsEndpoint.as_view(), name="api.v2.broadcasts_statistics"),
     url(r"^campaigns$", CampaignsEndpoint.as_view(), name="api.v2.campaigns"),
     url(r"^campaign_events$", CampaignEventsEndpoint.as_view(), name="api.v2.campaign_events"),
     url(r"^channels$", ChannelsEndpoint.as_view(), name="api.v2.channels"),
@@ -93,6 +97,7 @@ urlpatterns = [
     url(r"^events$", EventsEndpoint.as_view(), name="api.v2.events"),
     url(r"^events_v2$", EventsV2Endpoint.as_view(), name="api.v2.events_v2"),
     url(r"^events_group_by$", EventsGroupByCountEndpoint.as_view(), name="api.v2.events_group_by"),
+    url(r"^events_healthcheck$", EventsHealthCheckEndpoint.as_view(), name="api.v2.events_healthcheck"),
     url(r"^filter_templates$", FilterTemplatesEndpoint.as_view(), name="api.v2.filter_templates"),
     url(r"^filter_templates_new$", FilterTemplatesEndpointNew.as_view(), name="api.v2.filter_templates_new"),
     url(r"^internal_flows$", InternalFlowsAPIView.as_view(), name="api.v2.internal_flows"),

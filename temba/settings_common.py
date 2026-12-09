@@ -3,7 +3,6 @@ import socket
 import sys
 import urllib
 from datetime import timedelta
-from pathlib import Path
 
 import iptools
 import sentry_sdk
@@ -79,10 +78,20 @@ STORAGE_ROOT_DIR = "test_orgs" if TESTING else "orgs"
 # -----------------------------------------------------------------------------------
 AWS_ACCESS_KEY_ID = "aws_access_key_id"
 AWS_SECRET_ACCESS_KEY = "aws_secret_access_key"
-AWS_DEFAULT_ACL = "private"
+# buckets with ACLs disabled reject uploads that send any x-amz-acl header
+AWS_DEFAULT_ACL = None
+AWS_S3_REGION_NAME = None
 
 AWS_STORAGE_BUCKET_NAME = "dl-temba-io"
 AWS_BUCKET_DOMAIN = AWS_STORAGE_BUCKET_NAME + ".s3.amazonaws.com"
+
+# other buckets whose attachment URLs are pre-signed when rendered, besides AWS_STORAGE_BUCKET_NAME
+S3_MEDIA_BUCKETS = []
+S3_SIGNED_EXTRA_BUCKETS = []
+S3_PRESIGNED_URL_EXPIRES = 60 * 60
+
+# key prefixes under which objects are stored per org as <prefix>/<org_id>/..., only these can be signed for the editor
+S3_ORG_SCOPED_KEY_PREFIXES = ["attachments", "media"]
 
 # bucket where archives files are stored
 ARCHIVE_BUCKET = "dl-temba-archives"
@@ -114,6 +123,7 @@ LANGUAGES = (
     ("fr", _("French")),
     ("mn", _("Mongolian")),
     ("pt-br", _("Portuguese")),
+    ("ro", _("Romanian")),
     ("ru", _("Russian")),
 )
 DEFAULT_LANGUAGE = "en-us"
@@ -217,6 +227,7 @@ FORM_RENDERER = "django.forms.renderers.TemplatesSetting"
 
 MIDDLEWARE = (
     "django.middleware.security.SecurityMiddleware",
+    "weni_commons.kong.middleware.APIGatewayURLMiddleware",
     "django_permissions_policy.PermissionsPolicyMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -307,6 +318,8 @@ INSTALLED_APPS = (
     "smartmin.users",
     # django-timezone-field
     "timezone_field",
+    # weni shared utilities
+    "weni_commons",
     # temba apps
     "temba.apks",
     "temba.archives",
@@ -340,7 +353,9 @@ INSTALLED_APPS = (
     "temba.wpp_flows",
     "temba.projects",
     "temba.event_driven",
+    "weni.eda.django.eda_app",
     "temba.conversion_events",
+    "temba.wa_conversation_handovers",
 )
 
 # the last installed app that uses smartmin permissions
@@ -360,6 +375,8 @@ LOGGING = {
         "django.security.DisallowedHost": {"handlers": ["null"], "propagate": False},
         "django.db.backends": {"level": "ERROR", "handlers": ["console"], "propagate": False},
         "temba.formax": {"level": "DEBUG" if DEBUG else "ERROR", "handlers": ["console"], "propagate": False},
+        # Enables temba.conversion_events.* loggers under disable_existing_loggers=True (see assertLogs in tests).
+        "temba.conversion_events": {"level": "INFO", "handlers": ["console"], "propagate": False},
     },
 }
 
@@ -530,6 +547,7 @@ PERMISSIONS = {
         "import_translation",
         "export_results",
         "filter",
+        "media_urls",
         "menu",
         "recent_messages",
         "recent_contacts",
@@ -556,7 +574,7 @@ PERMISSIONS = {
         "sent",
         "update",
     ),
-    "msgs.broadcast": ("api", "detail", "schedule", "schedule_list", "schedule_read", "send"),
+    "msgs.broadcast": ("api", "detail", "schedule", "schedule_list", "schedule_read", "send", "statistics_api"),
     "msgs.label": ("api", "create_folder", "delete_folder"),
     "orgs.topup": ("manage",),
     "policies.policy": ("admin", "history", "give_consent"),
@@ -585,6 +603,7 @@ GROUP_PERMISSIONS = {
         "orgs.org_api",
         "orgs.org_spa",
         "orgs.org_surveyor",
+        "msgs.broadcast_statistics_api",
         "msgs.msg_api",
     ),
     "Granters": ("orgs.org_grant",),
@@ -621,6 +640,11 @@ GROUP_PERMISSIONS = {
         "policies.policy_history",
     ),
     "Marketing": (
+        "classifiers.classifier_api",
+        "classifiers.classifier_read",
+        "classifiers.classifier_list",
+        "classifiers.classifier_menu",
+        "classifiers.intent_api",
         "contacts.contact_api",
         "contacts.contact_archive",
         "contacts.contact_archived",
@@ -645,6 +669,12 @@ GROUP_PERMISSIONS = {
         "contacts.contactfield.*",
         "contacts.contactgroup.*",
         "contacts.contactimport.*",
+        "flows.flow.*",
+        "flows.flowstart_api",
+        "flows.flowstart_list",
+        "flows.flowlabel.*",
+        "flows.ruleset.*",
+        "globals.global_api",
         "msgs.broadcast.*",
         "msgs.broadcastschedule.*",
         "msgs.label.*",
@@ -662,6 +692,9 @@ GROUP_PERMISSIONS = {
         "msgs.msg_outbox",
         "msgs.msg_sent",
         "msgs.msg_update",
+        "tickets.ticket.*",
+        "tickets.ticketer_api",
+        "tickets.topic_api",
     ),
     "Administrators": (
         "airtime.airtimetransfer_list",
@@ -943,6 +976,7 @@ GROUP_PERMISSIONS = {
         "contacts.contactgroup_read",
         "contacts.contactimport_read",
         "globals.global_api",
+        "msgs.broadcast_statistics_api",
         "locations.adminboundary_boundaries",
         "locations.adminboundary_geometry",
         "locations.adminboundary_alias",
@@ -972,6 +1006,7 @@ GROUP_PERMISSIONS = {
         "flows.flow_export_results",
         "flows.flow_filter",
         "flows.flow_list",
+        "flows.flow_media_urls",
         "flows.flow_menu",
         "flows.flow_editor",
         "flows.flow_recent_messages",
@@ -1012,6 +1047,7 @@ GROUP_PERMISSIONS = {
         "contacts.contactgroup_api",
         "globals.global_api",
         "msgs.broadcast_api",
+        "msgs.broadcast_statistics_api",
         "notifications.notification_list",
         "tickets.ticket_api",
         "tickets.ticket_assign",
@@ -1140,9 +1176,14 @@ CELERY_BEAT_SCHEDULE = {
     "trim-http-logs": {"task": "trim_http_logs_task", "schedule": crontab(hour=3, minute=0)},
     "trim-sync-events": {"task": "trim_sync_events_task", "schedule": crontab(hour=3, minute=0)},
     "trim-webhook-event": {"task": "trim_webhook_event_task", "schedule": crontab(hour=3, minute=0)},
+    "trim-wa-conversation-handovers": {
+        "task": "trim_wa_conversation_handovers_task",
+        "schedule": timedelta(minutes=15),
+    },
     "update-org-activity": {"task": "update_org_activity_task", "schedule": crontab(hour=3, minute=5)},
     "update-unique-contact-counts": {"task": "update_unique_contact_counts", "schedule": crontab(hour=8, minute=0)},
-    "refresh-teams-tokens": {"task": "refresh_teams_tokens", "schedule": timedelta(minutes=55)},
+    "validate-datalake-layers": {"task": "validate_datalake_layers_task", "schedule": crontab(minute=30)},
+    "refresh-teams-tokens": {"task": "refresh_teams_tokens", "schedule": timedelta(minutes=30)},
     "squash-flow-category-counts": {"task": "squash_flow_category_counts", "schedule": timedelta(seconds=60)},
 }
 
@@ -1228,6 +1269,7 @@ TICKETER_TYPES = [
     "temba.tickets.types.wenichats.WeniChatsType",
     "temba.tickets.types.freshchat.FreshchatType",
     "temba.tickets.types.twilioflex2.TwilioFlex2Type",
+    "temba.tickets.types.generic.GenericType",
 ]
 
 CHANNEL_TYPES = [
@@ -1301,6 +1343,7 @@ CHANNEL_TYPES = [
     "temba.channels.types.instagram.InstagramType",
     "temba.channels.types.slack.SlackType",
     "temba.channels.types.teams.TeamsType",
+    "temba.channels.types.telephony.TelephonyPSTNType",
     "temba.channels.types.email.EmailType",
     "temba.channels.types.externalv2.ExternalV2Type",
 ]
@@ -1372,6 +1415,11 @@ FACEBOOK_APPLICATION_ID = os.environ.get("FACEBOOK_APPLICATION_ID", "")
 FACEBOOK_APPLICATION_SECRET = os.environ.get("FACEBOOK_APPLICATION_SECRET", "")
 FACEBOOK_WEBHOOK_SECRET = os.environ.get("FACEBOOK_WEBHOOK_SECRET", "")
 
+# Outlook mailbox consent. Leave the client id empty until email-proxy can refresh
+# Microsoft tokens. The secret is used only for the code exchange.
+APP_MICROSOFT_CLIENT_ID = os.environ.get("APP_MICROSOFT_CLIENT_ID", "")
+APP_MICROSOFT_CLIENT_SECRET = os.environ.get("APP_MICROSOFT_CLIENT_SECRET", "")
+
 WHATSAPP_ADMIN_SYSTEM_USER_ID = os.environ.get("WHATSAPP_ADMIN_SYSTEM_USER_ID", "")
 WHATSAPP_ADMIN_SYSTEM_USER_TOKEN = os.environ.get("WHATSAPP_ADMIN_SYSTEM_USER_TOKEN", "")
 WHATSAPP_FACEBOOK_BUSINESS_ID = os.environ.get("WHATSAPP_FACEBOOK_BUSINESS_ID", "")
@@ -1399,6 +1447,9 @@ IP_ADDRESSES = ("172.16.10.10", "162.16.10.20")
 # -----------------------------------------------------------------------------------
 MSG_FIELD_SIZE = os.environ.get("MSG_FIELD_SIZE", 1500)  # used for broadcast text and message campaign events
 FLOW_START_PARAMS_SIZE = 256  # used for params passed to flow start API endpoint
+FLOW_START_PARAM_VALUE_SIZE = int(
+    os.environ.get("FLOW_START_PARAM_VALUE_SIZE", 4096)
+)  # max length of each string in flow start params
 GLOBAL_VALUE_SIZE = 10_000  # max length of global values
 
 ORG_LIMIT_DEFAULTS = {
@@ -1413,6 +1464,7 @@ ORG_LIMIT_DEFAULTS = {
 SQUASH_BATCH_SIZE = int(os.environ.get("SQUASH_BATCH_SIZE", 5000))
 
 FLOW_CATEGORY_COUNT_SQUASH_BATCH_SIZE = int(os.environ.get("FLOW_CATEGORY_COUNT_SQUASH_BATCH_SIZE", 100))
+FLOW_PATH_COUNT_SQUASH_BATCH_SIZE = int(os.environ.get("FLOW_PATH_COUNT_SQUASH_BATCH_SIZE", 5000))
 
 # -----------------------------------------------------------------------------------
 # Data retention periods - tasks trim away data older than these settings
@@ -1426,6 +1478,7 @@ RETENTION_PERIODS = {
     "syncevent": timedelta(days=7),
     "webhookevent": timedelta(hours=48),
     "all_flowstart": timedelta(days=60),
+    "wa_conversation_handover": timedelta(hours=24),  # WhatsApp thread-idle window, same TTL as Courier's wac:* keys
 }
 
 # -----------------------------------------------------------------------------------
@@ -1433,6 +1486,12 @@ RETENTION_PERIODS = {
 # -----------------------------------------------------------------------------------
 MAILROOM_URL = None
 MAILROOM_AUTH_TOKEN = None
+
+# Concurrent mailroom contact creates when arming trigger_flow_uuid on a WhatsApp broadcast.
+# Sequential fallback is used inside atomic blocks (Django TestCase) so tests share the transaction.
+WHATSAPP_BROADCAST_URN_RESOLVE_CONCURRENCY = int(
+    os.environ.get("WHATSAPP_BROADCAST_URN_RESOLVE_CONCURRENCY", default=20)
+)
 
 # To allow manage fields to support up to 1000 fields
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 4000
@@ -1445,6 +1504,11 @@ MACHINE_HOSTNAME = socket.gethostname().split(".")[0]
 ELASTICSEARCH_URL = os.environ.get("ELASTICSEARCH_URL", "http://localhost:9200")
 ELASTICSEARCH_TIMEOUT_REQUEST = os.environ.get("ELASTICSEARCH_TIMEOUT_REQUEST", default=10)
 
+# Contact number search (Brazilian 9th digit) configuration.
+# CONTACT_SEARCH_MIN_VARIANT_LEN: minimum digits the no-9 variant must keep to be searched,
+# avoiding overly broad short fragments (e.g. "9676" -> "676").
+CONTACT_SEARCH_MIN_VARIANT_LEN = int(os.environ.get("CONTACT_SEARCH_MIN_VARIANT_LEN", default=4))
+
 # SextenX url
 SENTENX_URL = os.environ.get("SENTENX_URL", default="")
 
@@ -1456,9 +1520,34 @@ NEXUS_BASE_URL = os.environ.get("NEXUS_BASE_URL", default="https://nexus.dev.clo
 
 BILLING_BASE_URL = os.environ.get("BILLING_BASE_URL", default="https://billing.stg.cloud.weni.ai")
 
+INTEGRATIONS_BASE_URL = os.environ.get("INTEGRATIONS_BASE_URL", default="")
+
 FLOWEDITOR_SENTRY_DSN = os.environ.get("FLOWEDITOR_SENTRY_DSN", default="")
 
 INTERNAL_USER_EMAIL = os.environ.get("INTERNAL_USER_EMAIL", default="")
+
+# Connect session tokens (weni_commons.auth.SessionTokenAuthentication).
+# Override per environment via env vars — DynamoDB table/region differ between staging and production.
+WENI_SESSION_TOKEN_DYNAMODB_TABLE = os.environ.get(
+    "WENI_SESSION_TOKEN_DYNAMODB_TABLE", default="arn:aws:dynamodb:sa-east-1:739649339569:table/weni-session-tokens"
+)
+WENI_SESSION_TOKEN_DYNAMODB_REGION = os.environ.get("WENI_SESSION_TOKEN_DYNAMODB_REGION", default="sa-east-1")
+WENI_SESSION_TOKEN_MAX_REDIS_TTL = int(os.environ.get("WENI_SESSION_TOKEN_MAX_REDIS_TTL", default="3600"))
+WENI_SESSION_TOKEN_REDIS_ALIAS = os.environ.get("WENI_SESSION_TOKEN_REDIS_ALIAS", default="default")
+
+# Connect project authorization (weni_commons.auth.ConnectProjectAuthorization).
+# Without WENI_CONNECT_API_URL the permission class denies every request.
+WENI_CONNECT_API_URL = os.environ.get("WENI_CONNECT_API_URL", default="")
+WENI_CONNECT_AUTHORIZATION_TIMEOUT = int(os.environ.get("WENI_CONNECT_AUTHORIZATION_TIMEOUT", default="5"))
+
+# Kong API Gateway (weni_commons.kong) — used by kong_sync / kong_ensure_service.
+# Resolved from Django settings first, then env; no CLI flags needed when these are set.
+KONG_ADMIN_URL = os.environ.get("KONG_ADMIN_URL", default="http://kong-kong-admin.kong.svc:8001")
+KONG_URL_PREFIX = os.environ.get("KONG_URL_PREFIX", default="/flows")
+KONG_SERVICE = os.environ.get("KONG_SERVICE", default="flows-service")
+KONG_SERVICE_URL = os.environ.get("KONG_SERVICE_URL", default="https://flows.weni.ai")
+API_GATEWAY_PUBLIC_URL = os.environ.get("API_GATEWAY_PUBLIC_URL", default="https://cx.vtex.com")
+
 
 FLOW_PATH_RECENT_RUN_BATCH_SIZE = os.environ.get("FLOW_PATH_RECENT_RUN_BATCH_SIZE", default=50)
 
@@ -1470,15 +1559,83 @@ EVENTS_METRIC_NAME = os.environ.get("EVENTS_METRIC_NAME", default="")
 REDSHIFT_QUERY_BASE_URL = os.environ.get("REDSHIFT_QUERY_BASE_URL", default="")
 REDSHIFT_SECRET = os.environ.get("REDSHIFT_SECRET", default="")
 REDSHIFT_ROLE_ARN = os.environ.get("REDSHIFT_ROLE_ARN", default="")
+DATALAKE_VALIDATION_SLACK_WEBHOOK_URL = os.environ.get("DATALAKE_VALIDATION_SLACK_WEBHOOK_URL", default="")
+DATALAKE_VALIDATION_PROJECTS = [
+    project.strip()
+    for project in os.environ.get("DATALAKE_VALIDATION_PROJECTS", default="").split(",")
+    if project.strip()
+]
 
-# Path to the JWT public key
-BASE_DIR = Path(__file__).resolve().parent.parent
 
-JWT_PUBLIC_KEY_PATH = BASE_DIR / "temba" / "jwt_public_key.pem"
+def load_jwt_public_key(raw):
+    """Return the RS256 public key PEM from an env value, or None when unset.
 
-# The public key is loaded a single time at application startup.
-try:
-    with open(JWT_PUBLIC_KEY_PATH, "rb") as f:
-        JWT_PUBLIC_KEY = f.read()
-except FileNotFoundError:
-    JWT_PUBLIC_KEY = None
+    Newlines may be real or escaped as \\n, which is how single-line secrets are stored.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    return raw.replace("\\n", "\n").encode()
+
+
+# JWT public key used to verify RS256 Bearer tokens.
+JWT_PUBLIC_KEY = load_jwt_public_key(os.environ.get("JWT_PUBLIC_KEY", ""))
+
+WENI_VOICE_TOKEN = os.environ.get("WENI_VOICE_TOKEN", default="")
+
+WENI_ELEVENLABS_VOICE_ID = os.environ.get("WENI_ELEVENLABS_VOICE_ID", default="")
+
+WENI_WEBCHAT_ALLOWED_DOMAINS = [
+    domain.strip()
+    for domain in os.environ.get("WENI_WEBCHAT_ALLOWED_DOMAINS", default="").split(",")
+    if domain.strip()
+]
+
+SOCKET_BASE_URL = os.environ.get("SOCKET_BASE_URL", default="")
+
+# -----------------------------------------------------------------------------------
+# Event Driven Architecture configurations
+# -----------------------------------------------------------------------------------
+
+USE_EDA = os.environ.get("USE_EDA", "false").lower() in ("true", "1", "yes")
+
+if USE_EDA:
+    _eda_connection_backend = os.environ.get("EDA_CONNECTION_BACKEND")
+    if _eda_connection_backend:
+        EDA_CONNECTION_BACKEND = _eda_connection_backend
+
+    EDA_CONSUMERS_HANDLE = os.environ.get("EDA_CONSUMERS_HANDLE", "temba.event_driven.handle.handle_consumers")
+
+    EDA_BROKER_HOST = os.environ.get("EDA_BROKER_HOST", "localhost")
+    EDA_VIRTUAL_HOST = os.environ.get("EDA_VIRTUAL_HOST", "/")
+    EDA_BROKER_PORT = int(os.environ.get("EDA_BROKER_PORT", 5672))
+    EDA_BROKER_USER = os.environ.get("EDA_BROKER_USER", "guest")
+    EDA_BROKER_PASSWORD = os.environ.get("EDA_BROKER_PASSWORD", "guest")
+    EDA_WAIT_TIME_RETRY = int(os.environ.get("EDA_WAIT_TIME_RETRY", 5))
+
+    PIKA_EDA_BROKER_HOST = os.environ.get("PIKA_EDA_BROKER_HOST", EDA_BROKER_HOST)
+    PIKA_EDA_BROKER_PORT = int(os.environ.get("PIKA_EDA_BROKER_PORT", 5671))
+    PIKA_EDA_BROKER_USER = os.environ.get("PIKA_EDA_BROKER_USER", EDA_BROKER_USER)
+    PIKA_EDA_BROKER_PASSWORD = os.environ.get("PIKA_EDA_BROKER_PASSWORD", EDA_BROKER_PASSWORD)
+    PIKA_EDA_VIRTUAL_HOST = os.environ.get("PIKA_EDA_VIRTUAL_HOST", EDA_VIRTUAL_HOST)
+    PIKA_EDA_SSL_ENABLED = os.environ.get("PIKA_EDA_SSL_ENABLED", "true").lower() in ("true", "1", "yes")
+
+    AMQ_BROKER_HOST = os.environ.get("AMQ_BROKER_HOST", PIKA_EDA_BROKER_HOST)
+    AMQ_BROKER_PORT = int(os.environ.get("AMQ_BROKER_PORT", PIKA_EDA_BROKER_PORT))
+    AMQ_BROKER_USER = os.environ.get("AMQ_BROKER_USER", PIKA_EDA_BROKER_USER)
+    AMQ_BROKER_PASSWORD = os.environ.get("AMQ_BROKER_PASSWORD", PIKA_EDA_BROKER_PASSWORD)
+    AMQ_VIRTUAL_HOST = os.environ.get("AMQ_VIRTUAL_HOST", PIKA_EDA_VIRTUAL_HOST)
+    AMQ_BROKER_HEARTBEAT = int(os.environ.get("AMQ_BROKER_HEARTBEAT", 300))
+    AMQ_BROKER_SSL_SERVER_HOSTNAME = os.environ.get("AMQ_BROKER_SSL_SERVER_HOSTNAME")
+
+# -----------------------------------------------------------------------------------
+# Recent activities / Change history (weni.activities)
+# -----------------------------------------------------------------------------------
+
+RECENT_ACTIVITIES_LEGACY_ENABLED = os.environ.get("RECENT_ACTIVITIES_LEGACY_ENABLED", "true").lower() in (
+    "true",
+    "1",
+    "yes",
+)
+# Publishing requires USE_EDA and the AMQ_* broker settings above
+CHANGE_HISTORY_ENABLED = USE_EDA and os.environ.get("CHANGE_HISTORY_ENABLED", "false").lower() in ("true", "1", "yes")

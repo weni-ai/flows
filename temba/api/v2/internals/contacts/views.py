@@ -5,7 +5,6 @@ from typing import Optional
 
 import pyexcel
 from rest_framework import status
-from rest_framework.exceptions import AuthenticationFailed, NotAuthenticated
 from rest_framework.pagination import CursorPagination
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -15,35 +14,39 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 from weni.internal.authenticators import InternalOIDCAuthentication
 from weni.internal.permissions import CanCommunicateInternally
+from weni_commons.auth import CanCommunicateInternally as WeniCanCommunicateInternally, WeniAuthentication
+from weni_commons.auth.helpers import get_auth_context
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import exceptions as django_exceptions
 from django.core.exceptions import ValidationError
 from django.core.files import File
-from django.db import models
+from django.db import models, transaction
 from django.db.models import Sum, Value
 from django.db.models.functions import Coalesce
 from django.db.transaction import on_commit as on_transaction_commit
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
+from django.utils.decorators import method_decorator
 
-from temba.api.auth.jwt import BaseJWTAuthentication, OptionalJWTAuthentication
+from temba.api.auth.jwt import BaseJWTAuthentication, OptionalJWTAuthentication, RequiredJWTAuthentication
+from temba.api.auth.oidc import InternalOIDCExceptLambdaAuthentication
 from temba.api.v2.internals.contacts.serializers import (
+    CleanContactFieldsSerializer,
     ContactWithMessagesListSerializer,
     InternalContactFieldsValuesSerializer,
     InternalContactSerializer,
 )
-from temba.api.v2.internals.contacts.services import ContactImportDeduplicationService
+from temba.api.v2.internals.contacts.services import CleanContactFieldsService, ContactImportDeduplicationService
 from temba.api.v2.internals.helpers import get_object_or_404
 from temba.api.v2.internals.views import APIViewMixin
-from temba.api.v2.permissions import HasValidJWT, IsUserInOrg
+from temba.api.v2.permissions import HasValidJWT, HasValidLambdaIdentity, IsUserInOrg
 from temba.api.v2.serializers import (
     ContactFieldReadSerializer,
     ContactFieldWriteSerializer,
     ContactGroupWriteSerializer,
 )
-from temba.api.v2.validators import LambdaURLValidator
 from temba.api.v2.views_base import DefaultLimitOffsetPagination
 from temba.channels.models import Channel
 from temba.contacts.models import Contact, ContactField, ContactGroup, ContactImport, ContactURN, ExportContactsTask
@@ -60,22 +63,22 @@ User = get_user_model()
 
 
 class InternalContactView(APIViewMixin, APIView):
+    authentication_classes = [WeniAuthentication]
+    permission_classes = [WeniCanCommunicateInternally]
+
     def post(self, request: Request):
-        params = request.query_params
-        token = params.get("token")
-
-        if token is None:
-            raise NotAuthenticated()
-
-        if token != settings.BILLING_FIXED_ACCESS_TOKEN:
-            raise AuthenticationFailed()
+        auth = get_auth_context(request)
+        project_uuid = auth.project_uuid
 
         serializer = InternalContactSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         contacts_uuids = serializer.validated_data.get("contacts")
 
+        if Contact.objects.filter(uuid__in=contacts_uuids).exclude(org__proj_uuid=project_uuid).exists():
+            return Response({"error": "Contact not found"}, status=status.HTTP_404_NOT_FOUND)
+
         contacts = (
-            Contact.objects.filter(uuid__in=contacts_uuids)
+            Contact.objects.filter(uuid__in=contacts_uuids, org__proj_uuid=project_uuid)
             .select_related("org")
             .only("uuid", "org__proj_uuid", "name")
         )
@@ -107,6 +110,8 @@ class InternalContactFieldsEndpoint(APIViewMixin, APIView):
         if not project_uuid:
             return Response({"error": "Project not provided"}, status=status.HTTP_400_BAD_REQUEST)
         org = getattr(request, "org", None)
+        if org is not None and str(org.proj_uuid) != str(project_uuid):
+            return Response({"error": "Project mismatch"}, status=status.HTTP_403_FORBIDDEN)
         if not org:
             try:
                 org = Org.objects.get(proj_uuid=project_uuid)
@@ -130,7 +135,12 @@ class InternalContactFieldsEndpoint(APIViewMixin, APIView):
             request.data.get("channel_uuid") or request.data.get("channel") or getattr(request, "channel_uuid", None)
         )
 
-        if project_uuid:
+        attached_org = getattr(request, "org", None)
+        if attached_org is not None:
+            if project_uuid and str(project_uuid) != str(attached_org.proj_uuid):
+                return Response({"error": "Project mismatch"}, status=status.HTTP_403_FORBIDDEN)
+            self.org = attached_org
+        elif project_uuid:
             self.org = get_object_or_404(Org, field_error_name="project", proj_uuid=project_uuid)
 
         elif channel_uuid:
@@ -147,6 +157,9 @@ class InternalContactFieldsEndpoint(APIViewMixin, APIView):
             )
 
         email = self._get_request_email(request)
+        if not email:
+            return Response({"error": "User email not provided"}, status=status.HTTP_400_BAD_REQUEST)
+
         user = get_object_or_404(User, field_error_name="user", email=email)
 
         serializer = ContactFieldWriteSerializer(
@@ -159,23 +172,35 @@ class InternalContactFieldsEndpoint(APIViewMixin, APIView):
         return Response(serializer.validated_data)
 
     def _get_request_email(self, request):
-        payload = getattr(request, "jwt_payload", None)
-        if payload:
-            return payload.get("email") or payload.get("user_email") or request.data.get("user_email")
-        else:
-            return request.data.get("user_email") or getattr(request.user, "email", None)
+        payload = getattr(request, "jwt_payload", None) or {}
+        jwt_email = payload.get("email") or payload.get("user_email")
+        if jwt_email:
+            return jwt_email
+
+        trusted = CanCommunicateInternally().has_permission(request, self) is True
+        if trusted and request.data.get("user_email"):
+            return request.data.get("user_email")
+
+        user = getattr(request, "user", None)
+        if user and getattr(user, "is_authenticated", False) and getattr(user, "email", None):
+            return user.email
+
+        internal_email = getattr(settings, "INTERNAL_USER_EMAIL", "")
+        return internal_email or None
 
 
-class UpdateContactFieldsView(APIViewMixin, APIView, LambdaURLValidator):
-    authentication_classes = [OptionalJWTAuthentication]
+@method_decorator(transaction.non_atomic_requests, name="dispatch")
+class UpdateContactFieldsView(APIViewMixin, APIView):
+    """
+    Runs outside ATOMIC_REQUESTS so ContactField rows created in the same request (e.g. segment/orderform
+    fallback) are committed before mailroom's contact_modify reads the DB.
+    """
+
+    authentication_classes = [OptionalJWTAuthentication, InternalOIDCExceptLambdaAuthentication]
+    permission_classes = [HasValidJWT | CanCommunicateInternally | HasValidLambdaIdentity]
     renderer_classes = [JSONRenderer]
 
     def patch(self, request, *args, **kwargs):
-        if not getattr(request, "jwt_payload", None):
-            validation_response = self.protected_resource(request)  # pragma: no cover
-            if validation_response.status_code != 200:  # pragma: no cover
-                return validation_response
-
         project_uuid = (
             request.data.get("project_uuid") or request.data.get("project") or getattr(request, "project_uuid", None)
         )
@@ -270,13 +295,19 @@ class InternalContactGroupsView(APIViewMixin, APIView):
         else:
             return Response({"error": "Status is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Get org and user
         try:
-            org = Broadcast.objects.get(id=broadcast_id).org
-            user = User.objects.get(email=request.user.email)
-        except (Org.DoesNotExist, django_exceptions.ValidationError, Broadcast.DoesNotExist):
+            broadcast = Broadcast.objects.get(id=broadcast_id)
+        except Broadcast.DoesNotExist:
             return Response({"error": "Project or Broadcast not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        org = getattr(request, "org", None)
+        if org is None:
+            org = broadcast.org
+        elif broadcast.org_id != org.id:
+            return Response({"error": "Project or Broadcast not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        try:
+            user = User.objects.get(email=request.user.email)
         except User.DoesNotExist:
             return Response({"error": "User not found"}, status=status.HTTP_404_NOT_FOUND)
 
@@ -511,15 +542,16 @@ class ContactsImportConfirmView(APIViewMixin, APIView):
         if not import_id:
             return Response({"error": "import_id is required in URL."}, status=400)
         try:
-            contact_import = ContactImport.objects.get(id=import_id)
+            contact_import = ContactImport.objects.select_related("org").get(id=import_id)
         except ContactImport.DoesNotExist:
             return Response({"error": "Import not found."}, status=404)
 
-        # ensure the requester is the same user who confirmed the import
-        if not (getattr(request, "user", None) and request.user.is_authenticated):
+        user = getattr(request, "user", None)
+        if not (user and user.is_authenticated and contact_import.org.has_user(user)):
             return Response({"error": "Forbidden."}, status=403)
+
         confirmer_id = contact_import.modified_by_id
-        if not confirmer_id or request.user.id != confirmer_id:
+        if not confirmer_id or user.id != confirmer_id:
             return Response({"error": "Forbidden."}, status=403)
 
         info = contact_import.get_info()
@@ -547,8 +579,22 @@ class ContactsImportConfirmView(APIViewMixin, APIView):
             return Response({"error": "Project is required."}, status=400)
         if not import_id:
             return Response({"error": "import_id is required in URL."}, status=400)
+        org = getattr(request, "org", None)
+        if org is None:
+            org = self.get_org_from_request(
+                request,
+                body_keys=("project_uuid", "project"),
+                missing_status=400,
+                missing_error="Project is required.",
+                not_found_status=404,
+                not_found_error="Project not found.",
+            )
+            if isinstance(org, Response):
+                return org
+        elif str(org.proj_uuid) != str(project_uuid):
+            return Response({"error": "Project mismatch"}, status=403)
         try:
-            contact_import = ContactImport.objects.get(id=import_id)
+            contact_import = ContactImport.objects.get(id=import_id, org=org)
         except ContactImport.DoesNotExist:
             return Response({"error": "Import not found."}, status=404)
         # Simulate the form of the Preview of the CRUDL
@@ -811,3 +857,46 @@ class GroupsContactFieldsView(APIViewMixin, APIView):
 
         results = GroupContactFieldsService.get_fields_with_examples(org, groups_qs)
         return Response({"results": results})
+
+
+class CleanContactsFieldsView(APIViewMixin, APIView):
+    authentication_classes = [RequiredJWTAuthentication]
+    permission_classes = [HasValidJWT]
+
+    def post(self, request: Request):
+        project_uuid = request.data.get("project_uuid") or request.data.get("project")
+        token_project_uuid = getattr(request, "project_uuid", None)
+
+        if not project_uuid:
+            return Response({"error": "project_uuid is required"}, status=status.HTTP_400_BAD_REQUEST)
+
+        if token_project_uuid and str(token_project_uuid) != str(project_uuid):
+            return Response({"error": "project_uuid does not match token"}, status=status.HTTP_403_FORBIDDEN)
+
+        org = self.get_org_from_request(
+            request,
+            query_keys=(),
+            body_keys=("project_uuid", "project"),
+            missing_status=status.HTTP_400_BAD_REQUEST,
+            missing_error="project_uuid is required",
+            not_found_status=status.HTTP_404_NOT_FOUND,
+            not_found_error="Project not found",
+        )
+        if isinstance(org, Response):
+            return org
+
+        serializer = CleanContactFieldsSerializer(data=request.data, context={"org": org})
+        serializer.is_valid(raise_exception=True)
+
+        cleared_fields_count = CleanContactFieldsService.clear(
+            org,
+            serializer.validated_data["contact"],
+            jwt_payload=getattr(request, "jwt_payload", None),
+        )
+        return Response(
+            {
+                "message": "Contact fields cleaned successfully",
+                "cleared_fields_count": cleared_fields_count,
+            },
+            status=status.HTTP_200_OK,
+        )

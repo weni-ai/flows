@@ -17,6 +17,7 @@ from temba.msgs.models import Broadcast, Msg
 from temba.request_logs.models import HTTPLog
 from temba.tests import MockResponse, TembaTest, matchers, mock_mailroom
 from temba.tests.engine import MockSessionWriter
+from temba.tests.s3 import S3_SIGNING_SETTINGS
 from temba.tickets.models import Ticketer, TicketEvent
 from temba.utils import json
 
@@ -360,6 +361,53 @@ class MailroomClientTest(TembaTest):
                 json={"org_id": 1, "user_id": 12, "ticket_ids": [123, 345], "topic_id": 67},
             )
 
+    def test_ticket_change_ticketer(self):
+        with patch("requests.post") as mock_post:
+            mock_post.return_value = MockResponse(200, '{"changed_ids": [123]}')
+            response = get_client().ticket_change_ticketer(1, 12, [123, 345], 89)
+
+            self.assertEqual({"changed_ids": [123]}, response)
+            mock_post.assert_called_once_with(
+                "http://localhost:8090/mr/ticket/change_ticketer",
+                headers={"User-Agent": "Temba"},
+                json={"org_id": 1, "user_id": 12, "ticket_ids": [123, 345], "ticketer_id": 89},
+            )
+
+        # external_id is forwarded when supplied
+        with patch("requests.post") as mock_post:
+            mock_post.return_value = MockResponse(200, '{"changed_ids": [123]}')
+            response = get_client().ticket_change_ticketer(1, 12, [123, 345], 89, external_id="room-uuid")
+
+            self.assertEqual({"changed_ids": [123]}, response)
+            mock_post.assert_called_once_with(
+                "http://localhost:8090/mr/ticket/change_ticketer",
+                headers={"User-Agent": "Temba"},
+                json={
+                    "org_id": 1,
+                    "user_id": 12,
+                    "ticket_ids": [123, 345],
+                    "ticketer_id": 89,
+                    "external_id": "room-uuid",
+                },
+            )
+
+        # explicit empty string is forwarded (caller asked to clear)
+        with patch("requests.post") as mock_post:
+            mock_post.return_value = MockResponse(200, '{"changed_ids": [123]}')
+            get_client().ticket_change_ticketer(1, 12, [123, 345], 89, external_id="")
+
+            mock_post.assert_called_once_with(
+                "http://localhost:8090/mr/ticket/change_ticketer",
+                headers={"User-Agent": "Temba"},
+                json={
+                    "org_id": 1,
+                    "user_id": 12,
+                    "ticket_ids": [123, 345],
+                    "ticketer_id": 89,
+                    "external_id": "",
+                },
+            )
+
     def test_ticket_close(self):
         with patch("requests.post") as mock_post:
             mock_post.return_value = MockResponse(200, '{"changed_ids": [123]}')
@@ -618,6 +666,41 @@ class MailroomQueueTest(TembaTest):
                     "org_id": self.org.id,
                     "msg": {"text": "Sending a whatsapp text"},
                     "channel_id": channel.id,
+                    "queue": "wpp_broadcast_batch",
+                },
+                "queued_on": matchers.ISODate(),
+            },
+        )
+
+    def test_queue_whatsapp_broadcast_custom_data(self):
+        jenny = self.create_contact("Jenny", phone="+5551912345678")
+        custom_data = {"order_id": "1234567890-01", "tags": ["vip"]}
+        bcast = Broadcast.create(
+            self.org,
+            self.admin,
+            contacts=[jenny],
+            urns=["whatsapp:5561912345678"],
+            base_language="eng",
+            broadcast_type=Broadcast.BROADCAST_TYPE_WHATSAPP,
+            msg={"text": "Sending a whatsapp text", "custom_data": custom_data},
+            queue="wpp_broadcast_batch",
+        )
+
+        bcast.send_async()
+
+        self.assert_queued_batch_task(
+            self.org,
+            {
+                "type": "send_whatsapp_broadcast",
+                "org_id": self.org.id,
+                "task": {
+                    "urns": ["whatsapp:5561912345678"],
+                    "contact_ids": [jenny.id],
+                    "group_ids": [],
+                    "broadcast_id": bcast.id,
+                    "org_id": self.org.id,
+                    "msg": {"text": "Sending a whatsapp text", "custom_data": custom_data},
+                    "channel_id": None,
                     "queue": "wpp_broadcast_batch",
                 },
                 "queued_on": matchers.ISODate(),
@@ -930,6 +1013,37 @@ class EventTest(TembaTest):
             Event.from_msg(self.org, self.admin, msg_out3),
         )
 
+        owned = self.create_outgoing_msg(contact1, "Owned", channel=self.channel, status="F")
+        owned.failed_reason = Msg.FAILED_OTHER_OWNER
+        owned.save(update_fields=("failed_reason",))
+
+        owned_event = Event.from_msg(self.org, self.admin, owned)
+        self.assertEqual("msg_created", owned_event["type"])
+        self.assertEqual("F", owned_event["status"])
+        self.assertEqual("Owned", owned_event["msg"]["text"])
+        self.assertEqual("Another service has the conversation", owned_event["failed_reason_display"])
+        self.assertIsNone(owned_event["logs_url"])
+
+        self.assertNotIn("failed_reason_display", Event.from_msg(self.org, self.admin, msg_in))
+        self.assertNotIn("failed_reason_display", Event.from_msg(self.org, self.admin, msg_out))
+
+    @override_settings(**S3_SIGNING_SETTINGS)
+    def test_from_msg_presigns_s3_attachments(self):
+        contact = self.create_contact("Jim", phone="0979111111")
+        msg_in = self.create_incoming_msg(
+            contact,
+            "Look",
+            attachments=["image/jpeg:https://media-bucket.s3.amazonaws.com/media/photo.jpg", "geo:-35.99,26.47"],
+        )
+
+        signed_attachment, geo_attachment = Event.from_msg(self.org, self.admin, msg_in)["msg"]["attachments"]
+
+        self.assertTrue(
+            signed_attachment.startswith("image/jpeg:https://media-bucket.s3.sa-east-1.amazonaws.com/media/photo.jpg?")
+        )
+        self.assertIn("X-Amz-Signature=", signed_attachment)
+        self.assertEqual("geo:-35.99,26.47", geo_attachment)
+
     def test_from_flow_run(self):
         contact = self.create_contact("Jim", phone="0979111111")
         flow = self.get_flow("color_v13")
@@ -1083,7 +1197,7 @@ class EventTest(TembaTest):
             {
                 "type": "call_started",
                 "status": "I",
-                "status_display": "In Progress",
+                "status_display": "In progress",
                 "created_on": matchers.ISODate(),
                 "logs_url": None,
             },
@@ -1094,7 +1208,7 @@ class EventTest(TembaTest):
             {
                 "type": "call_started",
                 "status": "E",
-                "status_display": "Errored (Busy)",
+                "status_display": "Error (Busy)",
                 "created_on": matchers.ISODate(),
                 "logs_url": None,
             },

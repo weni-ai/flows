@@ -6,6 +6,7 @@ from django.utils import timezone
 
 from temba.contacts.models import Contact
 from temba.tests import CRUDLTestMixin, TembaTest, matchers, mock_mailroom
+from temba.tests.s3 import S3_SIGNING_SETTINGS
 from temba.utils.dates import datetime_to_timestamp
 
 from .models import Ticket, TicketCount, Ticketer, TicketEvent, Topic
@@ -58,6 +59,35 @@ class TicketTest(TembaTest):
             Ticket.bulk_change_topic(self.org, self.admin, [ticket], topic)
 
         mock_change_topic.assert_called_once_with(self.org.id, self.admin.id, [ticket.id], topic.id)
+
+        # test bulk changing ticketer (external_id defaults to None so mailroom preserves it)
+        new_ticketer = Ticketer.create(self.org, self.admin, MailgunType.slug, "alt@acme.com", {})
+        with patch("temba.mailroom.client.MailroomClient.ticket_change_ticketer") as mock_change_ticketer:
+            Ticket.bulk_change_ticketer(self.org, self.admin, [ticket], new_ticketer)
+
+        mock_change_ticketer.assert_called_once_with(
+            self.org.id, self.admin.id, [ticket.id], new_ticketer.id, external_id=None
+        )
+
+        # test bulk changing ticketer with an explicit external_id (the new ticketer's external identifier)
+        with patch("temba.mailroom.client.MailroomClient.ticket_change_ticketer") as mock_change_ticketer:
+            Ticket.bulk_change_ticketer(self.org, self.admin, [ticket], new_ticketer, external_id="room-uuid")
+
+        mock_change_ticketer.assert_called_once_with(
+            self.org.id, self.admin.id, [ticket.id], new_ticketer.id, external_id="room-uuid"
+        )
+
+        # bulk_change_ticketer must NOT skip tickets whose current ticketer is inactive — that's the whole point
+        ticketer.is_active = False
+        ticketer.save(update_fields=("is_active",))
+        with patch("temba.mailroom.client.MailroomClient.ticket_change_ticketer") as mock_change_ticketer:
+            Ticket.bulk_change_ticketer(self.org, self.admin, [ticket], new_ticketer)
+
+        mock_change_ticketer.assert_called_once_with(
+            self.org.id, self.admin.id, [ticket.id], new_ticketer.id, external_id=None
+        )
+        ticketer.is_active = True
+        ticketer.save(update_fields=("is_active",))
 
         # test bulk closing
         with patch("temba.mailroom.client.MailroomClient.ticket_close") as mock_close:
@@ -251,7 +281,7 @@ class TicketCRUDLTest(TembaTest, CRUDLTestMixin):
         menu = response.json()["results"]
         self.assertEqual(
             [
-                {"id": "mine", "name": "My Tickets", "icon": "coffee", "count": 2},
+                {"id": "mine", "name": "My tickets", "icon": "coffee", "count": 2},
                 {"id": "unassigned", "name": "Unassigned", "icon": "mail", "count": 1},
                 {"id": "all", "name": "All", "icon": "archive", "count": 3},
             ],
@@ -411,6 +441,25 @@ class TicketCRUDLTest(TembaTest, CRUDLTestMixin):
             self.assertIsNotNone(response.json()["next"])
 
     @mock_mailroom
+    @override_settings(**S3_SIGNING_SETTINGS)
+    def test_folder_presigns_s3_attachments(self, mr_mocks):
+        self.login(self.admin)
+
+        contact = self.create_contact("Joe", phone="123", last_seen_on=timezone.now())
+        self.create_ticket(self.mailgun, contact, "Question 1")
+        self.create_incoming_msg(
+            contact, "See photo", attachments=["image/jpeg:https://media-bucket.s3.amazonaws.com/media/photo.jpg"]
+        )
+
+        response = self.client.get(reverse("tickets.ticket_folder", kwargs={"folder": "all", "status": "open"}))
+
+        (signed_attachment,) = response.json()["results"][0]["last_msg"]["attachments"]
+        self.assertTrue(
+            signed_attachment.startswith("image/jpeg:https://media-bucket.s3.sa-east-1.amazonaws.com/media/photo.jpg?")
+        )
+        self.assertIn("X-Amz-Signature=", signed_attachment)
+
+    @mock_mailroom
     def test_note(self, mr_mocks):
         ticket = self.create_ticket(self.mailgun, self.contact, "Ticket 1")
 
@@ -532,7 +581,7 @@ class TicketerCRUDLTest(TembaTest, CRUDLTestMixin):
 
         self.assertContains(response, "Email (bob@acme.com)")
         self.assertContains(response, "ticketer/delete/")
-        self.assertContains(response, "HTTP Log")
+        self.assertContains(response, "HTTP log")
         self.assertContains(response, reverse("request_logs.httplog_ticketer", args=[ticketer.uuid]))
 
     def test_connect(self):
@@ -565,7 +614,7 @@ class TicketerCRUDLTest(TembaTest, CRUDLTestMixin):
 
         # fetch delete modal
         response = self.assertDeleteFetch(delete_url)
-        self.assertContains(response, "You are about to delete")
+        self.assertContains(response, "You're about to delete")
 
         # submit to delete it
         response = self.assertDeleteSubmit(delete_url, object_deactivated=ticketer, success_status=200)
