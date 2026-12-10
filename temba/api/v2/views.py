@@ -1,5 +1,4 @@
 import itertools
-import os
 from datetime import timedelta
 from enum import Enum
 from types import SimpleNamespace
@@ -30,6 +29,11 @@ from temba.api.models import APIToken, Resthook, ResthookSubscriber, WebHookEven
 from temba.api.v2.broadcast_media import BroadcastMultiPartParser, payload_with_media, prepare_broadcast_request
 from temba.api.v2.broadcasts_statistics.views import BroadcastsStatisticsEndpoint
 from temba.api.v2.elasticsearch.views import ContactsElasticSearchEndpoint
+from temba.api.v2.events_reporting import (
+    events_health_error_response,
+    events_health_skipped_response,
+    events_query_error_response,
+)
 from temba.api.v2.pagination import FlowsPagination
 from temba.api.v2.views_base import (
     BaseAPIView,
@@ -88,6 +92,7 @@ from .serializers import (
     ContactTemplateSerializerNew,
     ContactWriteSerializer,
     EventFilterSerializer,
+    EventGroupByFilterSerializer,
     ExternalServicesReadSerializer,
     FilterTemplateSerializer,
     FilterTemplateSerializerNew,
@@ -5726,8 +5731,8 @@ class EventsEndpoint(BaseAPIView):
             processed_events = fetch_events_for_org(user, **serializer.validated_data)
 
             return Response(processed_events)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            return events_query_error_response(request, exc, "EventsEndpoint", self.get_org())
 
     @classmethod
     def get_read_explorer(cls):
@@ -5784,8 +5789,8 @@ class EventsV2Endpoint(BaseAPIView):
             processed_events = fetch_events_for_org(request.user, **filters)
 
             return Response(processed_events)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            return events_query_error_response(request, exc, "EventsV2Endpoint", self.get_org())
 
     @classmethod
     def get_read_explorer(cls):
@@ -5823,7 +5828,7 @@ class EventsGroupByCountEndpoint(BaseAPIView):
     permission = "orgs.org_api"
 
     def get(self, request, *args, **kwargs):
-        serializer = EventFilterSerializer(data=request.query_params)
+        serializer = EventGroupByFilterSerializer(data=request.query_params)
         serializer.is_valid(raise_exception=True)
 
         try:
@@ -5837,8 +5842,8 @@ class EventsGroupByCountEndpoint(BaseAPIView):
             processed_events = fetch_event_counts_for_org(user, **serializer.validated_data)
 
             return Response(processed_events)
-        except Exception as e:
-            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        except Exception as exc:
+            return events_query_error_response(request, exc, "EventsGroupByCountEndpoint", self.get_org())
 
     @classmethod
     def get_read_explorer(cls):
@@ -5871,46 +5876,38 @@ class EventsGroupByCountEndpoint(BaseAPIView):
         }
 
 
-class EventsHealthCheckEndpoint(views.APIView):
+class EventsHealthCheckEndpoint(BaseAPIView):
     """
-    Health check endpoint for get_events functionality.
-    Tests if the fetch_events_for_org service is working correctly.
-    Uses a project_id from environment variable EVENTS_HEALTH_CHECK_PROJECT_UUID.
-    Returns 200 if healthy, 503 if there's an error.
+    Health check for the datalake events path, for the same callers as the events endpoint.
+
+    It queries the caller's own project. An org without a project, or a request that resolves no org, is the
+    caller's configuration: the datalake is not called and nothing is sent to Sentry.
     """
 
-    permission_classes = []  # No authentication required for health checks
+    permission = "orgs.org_api"
 
     def get(self, request, *args, **kwargs):
-        try:
-            # Get project_id from environment variable (assumed to be valid UUID string)
-            project_id = os.environ.get("EVENTS_HEALTH_CHECK_PROJECT_UUID")
+        org = self.get_org()
+        # str(None) is "None", which the SDK treats as a present project, so reject it before the call.
+        if org is None or not org.proj_uuid:
+            return events_health_skipped_response(org)
 
-            # Prepare minimal test parameters (last 24 hours, limit 1 for quick check)
+        try:
             date_end = timezone.now()
             date_start = date_end - timedelta(hours=24)
-
-            # Format dates as UTC ISO strings with Z suffix
             date_start_str = date_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
             date_end_str = date_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
-            # Check if events are available for this project
             dl_get_events(
-                project=project_id,
+                project=str(org.proj_uuid),
                 date_start=date_start_str,
                 date_end=date_end_str,
                 limit=1,
             )
 
-            # If we got here without exception, the service is working
             return Response(
                 {"status": "healthy", "message": "get_events service is operational"},
                 status=status.HTTP_200_OK,
             )
-
-        except Exception as e:
-            # Return 503 if there's any error
-            return Response(
-                {"status": "error", "message": str(e)},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+        except Exception as exc:
+            return events_health_error_response(request, exc, org)

@@ -1,3 +1,8 @@
+3.115.5
+----------
+* fix: (security) events endpoint errors no longer include internal failure details, and the events health check requires the same API authentication as the events endpoint
+* fix: events_group_by requires metadata_key, and an unknown silver table returns 400
+
 3.115.4
 ----------
 * test: add timezone parity and HAML template compilation tests as a safety net for the Django 5.2 upgrade (stage 0)
