@@ -16,7 +16,7 @@
 
 | Etapa | Spec filha (uma por PR) | Ciclo | Pré-condição para criar ou iniciar a spec | Status |
 |-------|------------------------|-------|-------------------------------------------|--------|
-| 0 — preparação no 3.2 | [025-django-upgrade-stage0](../025-django-upgrade-stage0/spec.md): testes de proteção | SDD Full | nenhuma | plan e tasks prontos |
+| 0 — preparação no 3.2 | [025-django-upgrade-stage0](../025-django-upgrade-stage0/spec.md): testes de proteção | SDD Full | nenhuma | em main desde 2026-12-03 |
 | 0 | `026-django-upgrade-stage0-removed-apis`: APIs removidas no 4.0 e filtro de avisos | SDD Full | 025 em `main` | entra no próprio PR |
 | 0 | `027-django-upgrade-stage0-post-logout`: logout por POST | SDD Lite | 026 em `main` | entra no próprio PR |
 | 0 | `028-django-upgrade-stage0-remove-csv-imports`: remoção do `smartmin.csv_imports` | SDD Lite | 026 em `main` | entra no próprio PR |
