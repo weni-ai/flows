@@ -1,4 +1,4 @@
-from django.conf.urls import url
+from django.urls import path
 
 from temba.contacts.models import URN
 
@@ -28,8 +28,8 @@ class EmailType(ChannelType):
     def get_urls(self):
         return [
             self.get_claim_url(),
-            url(r"^outlook/start$", OutlookStart.as_view(channel_type=self), name="outlook_start"),
-            url(r"^outlook/callback$", OutlookCallback.as_view(channel_type=self), name="outlook_callback"),
+            path("outlook/start", OutlookStart.as_view(channel_type=self), name="outlook_start"),
+            path("outlook/callback", OutlookCallback.as_view(channel_type=self), name="outlook_callback"),
         ]
 
     def deactivate(self, channel):

@@ -6,7 +6,7 @@
 
 **Created**: 2026-11-27
 
-**Status**: Draft
+**Status**: Implemented
 
 **Input**: Primeira das quatro specs da etapa 0 da spec guarda-chuva [024-django-5-2-upgrade](../024-django-5-2-upgrade/spec.md): escrever, ainda no Django 3.2 e antes de qualquer outra mudança, os testes que fixam o comportamento atual de fuso horário e a compilação dos templates HAML. Eles protegem as outras specs da etapa 0 e as etapas 1 a 3.
 

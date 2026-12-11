@@ -3,7 +3,7 @@ import copy
 import hashlib
 import hmac
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.parse import quote
@@ -2144,12 +2144,12 @@ class ChannelLogTest(TembaTest):
         self.assertContains(response, "{&quot;say&quot;: &quot;Hello&quot;}")
 
         # if duration isn't set explicitly, it can be calculated
-        call.started_on = datetime(2019, 8, 12, 11, 4, 0, 0, timezone.utc)
+        call.started_on = datetime(2019, 8, 12, 11, 4, 0, 0, dt_timezone.utc)
         call.status = IVRCall.STATUS_IN_PROGRESS
         call.duration = None
         call.save(update_fields=("started_on", "status", "duration"))
 
-        with patch("django.utils.timezone.now", return_value=datetime(2019, 8, 12, 11, 4, 30, 0, timezone.utc)):
+        with patch("django.utils.timezone.now", return_value=datetime(2019, 8, 12, 11, 4, 30, 0, dt_timezone.utc)):
             response = self.client.get(
                 reverse("channels.channellog_list", args=[self.channel.uuid]) + "?connections=1"
             )
