@@ -1,4 +1,4 @@
-from django.conf.urls import url
+from django.urls import path
 from django.utils.translation import gettext_lazy as _
 
 from temba.channels.models import Channel, ChannelType
@@ -104,4 +104,4 @@ class VonageType(ChannelType):
             client.delete_application(app_id)
 
     def get_urls(self):
-        return [self.get_claim_url(), url(r"^search$", SearchView.as_view(), name="search")]
+        return [self.get_claim_url(), path("search", SearchView.as_view(), name="search")]
