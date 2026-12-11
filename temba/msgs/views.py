@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+from urllib.parse import quote_plus
 
 from smartmin.views import (
     SmartCreateView,
@@ -19,7 +20,7 @@ from django.forms import Form
 from django.http import HttpResponse, HttpResponseRedirect
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.http import is_safe_url, urlquote_plus
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils.translation import gettext_lazy as _
 
 from temba.archives.models import Archive
@@ -125,7 +126,7 @@ class InboxView(SpaMixin, OrgPermsMixin, BulkActionMixin, SmartListView):
         return self.system_label
 
     def derive_export_url(self):
-        redirect = urlquote_plus(self.request.get_full_path())
+        redirect = quote_plus(self.request.get_full_path())
         label = self.derive_label()
         label_id = label.uuid if isinstance(label, Label) else label
         return "%s?l=%s&redirect=%s" % (reverse("msgs.msg_export"), label_id, redirect)
@@ -619,7 +620,7 @@ class MsgCRUDL(SmartCRUDL):
 
         def get_success_url(self):
             redirect = self.request.GET.get("redirect")
-            if redirect and not is_safe_url(redirect, self.request.get_host()):
+            if redirect and not url_has_allowed_host_and_scheme(redirect, allowed_hosts=self.request.get_host()):
                 redirect = None
 
             return redirect or reverse("msgs.msg_inbox")
