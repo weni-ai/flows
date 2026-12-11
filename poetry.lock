@@ -4809,14 +4809,14 @@ requests = ">=2.25.0,<3.0"
 
 [[package]]
 name = "weni-rp-apps"
-version = "2.13.2"
+version = "2.13.3a1"
 description = "Weni apps for Rapidpro Platform"
 optional = false
 python-versions = "<3.13,>=3.10"
 groups = ["main"]
 files = [
-    {file = "weni_rp_apps-2.13.2-py3-none-any.whl", hash = "sha256:201de1a0f25ff0664234a56c4c720a72251f0437f2246d35f6798f3961b40a9c"},
-    {file = "weni_rp_apps-2.13.2.tar.gz", hash = "sha256:dd1ea630e557259b9504c451f360bb05802d4fc6a814bc0cdaca207d9c641b81"},
+    {file = "weni_rp_apps-2.13.3a1-py3-none-any.whl", hash = "sha256:67064420ddf9f43c47ae0a4ddcef4f8c1ac01dae84e3cc9cf07f6fa5915fad84"},
+    {file = "weni_rp_apps-2.13.3a1.tar.gz", hash = "sha256:426ca7f24e7c134029f0ecb68aeb1d4d550a3db4246264ae905dc9c5e31814d5"},
 ]
 
 [package.dependencies]
@@ -5144,4 +5144,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<3.12"
-content-hash = "01b3e580c8b91327d75c6cbff2d954a7f260f41f23b1fa9ea1041f4eb8d7901f"
+content-hash = "36398a8035ec419d10df1ee93201df23165d5e78f3d80b2b32fc78421ff3c6bf"
