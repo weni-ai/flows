@@ -1,5 +1,5 @@
 import itertools
-from datetime import timedelta
+from datetime import timedelta, timezone as dt_timezone
 from enum import Enum
 from types import SimpleNamespace
 
@@ -5895,8 +5895,8 @@ class EventsHealthCheckEndpoint(BaseAPIView):
         try:
             date_end = timezone.now()
             date_start = date_end - timedelta(hours=24)
-            date_start_str = date_start.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            date_end_str = date_end.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            date_start_str = date_start.astimezone(dt_timezone.utc).isoformat().replace("+00:00", "Z")
+            date_end_str = date_end.astimezone(dt_timezone.utc).isoformat().replace("+00:00", "Z")
 
             dl_get_events(
                 project=str(org.proj_uuid),
