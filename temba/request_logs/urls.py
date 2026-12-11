@@ -1,5 +1,5 @@
-from django.conf.urls import include, url
+from django.urls import include, path
 
 from .views import HTTPLogCRUDL
 
-urlpatterns = [url(r"^", include(HTTPLogCRUDL().as_urlpatterns()))]
+urlpatterns = [path("", include(HTTPLogCRUDL().as_urlpatterns()))]
