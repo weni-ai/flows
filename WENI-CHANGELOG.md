@@ -1,3 +1,7 @@
+3.116.1
+----------
+* chore: prepare for Django 4.2 by replacing APIs removed in Django 4.0 (stage 0)
+
 3.116.0
 ----------
 * feat: add WASellerRoomPending model, ticket attendance index, and database migrations- #946
