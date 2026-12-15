@@ -8,8 +8,9 @@ from django.utils import timezone
 
 from temba.contacts.models import URN
 from temba.tests import TembaTest
+from temba.tickets.models import Ticketer
 from temba.wa_conversation_handovers import tasks
-from temba.wa_conversation_handovers.models import WAConversationHandover
+from temba.wa_conversation_handovers.models import WAConversationHandover, WASellerRoomPending
 from temba.wa_conversation_handovers.tasks import trim_wa_conversation_handovers_task
 
 
@@ -234,3 +235,148 @@ class TrimWAConversationHandoversTaskTest(TembaTest):
             settings.CELERY_BEAT_SCHEDULE["trim-wa-conversation-handovers"],
         )
         self.assertEqual(timedelta(hours=24), settings.RETENTION_PERIODS["wa_conversation_handover"])
+
+
+class WASellerRoomPendingTests(TembaTest):
+    def setUp(self):
+        super().setUp()
+        self.channel = self.create_channel("WA", "WhatsApp", "1234567890")
+        self.contact = self.create_contact("Ana", phone="+5511999999999")
+        self.ticketer = Ticketer.create(self.org, self.user, "internal", "Tickets", {})
+        self.other_ticketer = Ticketer.create(self.org, self.user, "internal", "Tickets 2", {})
+        self.occurred_on = timezone.now()
+
+    def _create(self, **overrides):
+        defaults = {
+            "org": self.org,
+            "channel": self.channel,
+            "contact": self.contact,
+            "ticketer": self.ticketer,
+            "occurred_on": self.occurred_on,
+        }
+        defaults.update(overrides)
+        return WASellerRoomPending.objects.create(**defaults)
+
+    def _indexdef(self, name):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT indexdef FROM pg_indexes WHERE indexname = %s", [name])
+            row = cursor.fetchone()
+        self.assertIsNotNone(row, name)
+        return row[0]
+
+    def _upsert(self, *, ticketer_id, room_uuid, occurred_on):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO wa_seller_room_pending(
+                    org_id, channel_id, contact_id, ticketer_id, room_uuid, occurred_on, created_on
+                )
+                VALUES(%s, %s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (channel_id, contact_id) WHERE resolved_on IS NULL
+                DO UPDATE SET
+                  occurred_on = LEAST(wa_seller_room_pending.occurred_on, EXCLUDED.occurred_on),
+                  room_uuid = COALESCE(wa_seller_room_pending.room_uuid, EXCLUDED.room_uuid),
+                  ticketer_id = EXCLUDED.ticketer_id
+                """,
+                [self.org.id, self.channel.id, self.contact.id, ticketer_id, room_uuid, occurred_on],
+            )
+
+    def _pending(self):
+        return WASellerRoomPending.objects.get(channel=self.channel, contact=self.contact, resolved_on__isnull=True)
+
+    def test_migration_creates_table_and_indexes(self):
+        pending = self._create(room_uuid="room-1")
+        self.assertIsNone(pending.resolved_on)
+        self.assertEqual("room-1", pending.room_uuid)
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT column_default, is_nullable
+                FROM information_schema.columns
+                WHERE table_name = %s AND column_name = %s
+                """,
+                ["wa_seller_room_pending", "created_on"],
+            )
+            column_default, is_nullable = cursor.fetchone()
+        self.assertIn("now()", column_default)
+        self.assertEqual("NO", is_nullable)
+
+        unique_index = self._indexdef("uq_wa_seller_room_pending")
+        self.assertIn("CREATE UNIQUE INDEX", unique_index)
+        self.assertIn("channel_id", unique_index)
+        self.assertIn("contact_id", unique_index)
+        self.assertIn("resolved_on IS NULL", unique_index)
+
+        attendance_index = self._indexdef("tickets_ticket_seller_attendance")
+        self.assertIn("last_activity_on", attendance_index)
+        self.assertIn("->>", attendance_index)
+        self.assertIn("seller_attendance", attendance_index)
+        self.assertIn("whatsapp_business_app", attendance_index)
+        self.assertIn("'O'", attendance_index)
+        self.assertNotIn('"whatsapp_business_app"', attendance_index)
+
+    def test_second_unresolved_row_rejected(self):
+        self._create()
+
+        with transaction.atomic():
+            with self.assertRaises(IntegrityError):
+                self._create()
+
+        other_channel = self.create_channel("WA", "WhatsApp 2", "1234567891")
+        self._create(channel=other_channel)
+        other_contact = self.create_contact("Bob", phone="+5511888888888")
+        self._create(contact=other_contact)
+
+        self.assertEqual(
+            1,
+            WASellerRoomPending.objects.filter(
+                channel=self.channel, contact=self.contact, resolved_on__isnull=True
+            ).count(),
+        )
+
+    def test_resolved_row_allows_new_unresolved(self):
+        first = self._create()
+        first.resolved_on = timezone.now()
+        first.save(update_fields=["resolved_on"])
+
+        second = self._create(room_uuid="room-2")
+
+        first.refresh_from_db()
+        self.assertIsNotNone(first.resolved_on)
+        self.assertIsNone(second.resolved_on)
+        self.assertEqual(2, WASellerRoomPending.objects.filter(channel=self.channel, contact=self.contact).count())
+        self.assertEqual(
+            1,
+            WASellerRoomPending.objects.filter(
+                channel=self.channel, contact=self.contact, resolved_on__isnull=True
+            ).count(),
+        )
+
+    def test_upsert_keeps_earliest_occurred_on_and_room_uuid(self):
+        later = timezone.now()
+        earlier = later - timedelta(hours=1)
+
+        self._upsert(ticketer_id=self.ticketer.id, room_uuid=None, occurred_on=later)
+        pending = self._pending()
+        created_on = pending.created_on
+        self.assertEqual(later, pending.occurred_on)
+        self.assertIsNone(pending.room_uuid)
+
+        self._upsert(ticketer_id=self.other_ticketer.id, room_uuid="room-1", occurred_on=earlier)
+        pending = self._pending()
+        self.assertEqual(earlier, pending.occurred_on)
+        self.assertEqual("room-1", pending.room_uuid)
+        self.assertEqual(self.other_ticketer.id, pending.ticketer_id)
+        self.assertEqual(created_on, pending.created_on)
+
+        self._upsert(ticketer_id=self.ticketer.id, room_uuid=None, occurred_on=later)
+        pending = self._pending()
+        self.assertEqual(earlier, pending.occurred_on)
+        self.assertEqual("room-1", pending.room_uuid)
+        self.assertEqual(self.ticketer.id, pending.ticketer_id)
+        self.assertEqual(created_on, pending.created_on)
+        self.assertEqual(
+            1,
+            WASellerRoomPending.objects.filter(channel=self.channel, contact=self.contact).count(),
+        )
