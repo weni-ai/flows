@@ -52,3 +52,31 @@ class WAConversationHandover(models.Model):
             models.Index(fields=["org", "contact_urn", "consumed_on"], name="idx_wa_conv_handover_urn"),
             models.Index(fields=["channel", "contact", "-occurred_on"], name="idx_wa_conv_handover_history"),
         ]
+
+
+class WASellerRoomPending(models.Model):
+    """
+    One unresolved row per channel and contact while Live Desk has not accepted the room.
+
+    Mailroom is the only writer. Messages stay on msgs_msg.
+    """
+
+    org = models.ForeignKey(Org, related_name="wa_seller_room_pendings", on_delete=models.PROTECT)
+    channel = models.ForeignKey(Channel, related_name="wa_seller_room_pendings", on_delete=models.PROTECT)
+    contact = models.ForeignKey("contacts.Contact", related_name="wa_seller_room_pendings", on_delete=models.PROTECT)
+    ticketer = models.ForeignKey("tickets.Ticketer", related_name="wa_seller_room_pendings", on_delete=models.PROTECT)
+
+    room_uuid = models.CharField(max_length=255, null=True, blank=True)
+    occurred_on = models.DateTimeField()
+    resolved_on = models.DateTimeField(null=True, blank=True)
+    created_on = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        db_table = "wa_seller_room_pending"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["channel", "contact"],
+                condition=Q(resolved_on=None),
+                name="uq_wa_seller_room_pending",
+            ),
+        ]

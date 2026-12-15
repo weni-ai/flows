@@ -1,10 +1,8 @@
 import itertools
-import logging
 from datetime import timedelta
 from enum import Enum
 from types import SimpleNamespace
 
-import sentry_sdk
 from rest_framework import generics, status, views
 from rest_framework.pagination import CursorPagination
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
@@ -28,15 +26,14 @@ from django.utils.translation import ugettext_lazy as _
 from django.views.decorators.csrf import csrf_exempt
 
 from temba.api.models import APIToken, Resthook, ResthookSubscriber, WebHookEvent
-from temba.api.v2.broadcast_media import (
-    BroadcastMultiPartParser,
-    _redact_exception_messages,
-    correlation_identifier,
-    payload_with_media,
-    prepare_broadcast_request,
-)
+from temba.api.v2.broadcast_media import BroadcastMultiPartParser, payload_with_media, prepare_broadcast_request
 from temba.api.v2.broadcasts_statistics.views import BroadcastsStatisticsEndpoint
 from temba.api.v2.elasticsearch.views import ContactsElasticSearchEndpoint
+from temba.api.v2.events_reporting import (
+    events_health_error_response,
+    events_health_skipped_response,
+    events_query_error_response,
+)
 from temba.api.v2.pagination import FlowsPagination
 from temba.api.v2.views_base import (
     BaseAPIView,
@@ -67,7 +64,6 @@ from temba.orgs.models import OrgRole
 from temba.templates.models import Template, TemplateTranslation
 from temba.tickets.models import Ticket, Ticketer, Topic
 from temba.utils import splitting_getlist, str_to_bool
-from temba.utils.sentry import remove_request_body_and_frame_vars
 from temba.wpp_flows.models import WhatsappFlow
 from temba.wpp_products.models import Product
 
@@ -5993,16 +5989,7 @@ class EventsHealthCheckEndpoint(BaseAPIView):
         org = self.get_org()
         # str(None) is "None", which the SDK treats as a present project, so reject it before the call.
         if org is None or not org.proj_uuid:
-            reason = "no_org" if org is None else "no_project"
-            events_report_logger.warning(
-                "events health check skipped: reason=%s org_id=%s",
-                reason,
-                "" if org is None else org.id,
-            )
-            return Response(
-                {"status": "error", "message": EVENTS_HEALTH_UNAVAILABLE},
-                status=status.HTTP_503_SERVICE_UNAVAILABLE,
-            )
+            return events_health_skipped_response(org)
 
         try:
             date_end = timezone.now()
