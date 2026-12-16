@@ -1,3 +1,7 @@
+3.116.0
+----------
+* feat: add WASellerRoomPending model, ticket attendance index, and database migrations- #946
+
 3.115.5
 ----------
 * fix: (security) events endpoint errors no longer include internal failure details, and the events health check requires the same API authentication as the events endpoint
