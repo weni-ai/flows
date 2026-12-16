@@ -17,7 +17,6 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
-from django.utils import timezone
 
 from temba.api.auth.jwt import OptionalJWTAuthentication
 from temba.api.v2.internals.contacts.serializers import CleanContactFieldsSerializer
@@ -2131,8 +2130,8 @@ class ContactsWithMessagesViewTest(TembaTest):
 
     def setUp(self):
         super().setUp()
-        self.start = dt.datetime(2025, 1, 1, 0, 0, tzinfo=timezone.utc)
-        self.end = dt.datetime(2025, 1, 2, 23, 59, tzinfo=timezone.utc)
+        self.start = dt.datetime(2025, 1, 1, 0, 0, tzinfo=dt.timezone.utc)
+        self.end = dt.datetime(2025, 1, 2, 23, 59, tzinfo=dt.timezone.utc)
         self.contact1 = super().create_contact("Alice", urns=["tel:+1111111111"])
         self.contact1.created_on = self.start
         self.contact1.save(update_fields=["created_on"])

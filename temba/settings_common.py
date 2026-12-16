@@ -2,6 +2,7 @@ import os
 import socket
 import sys
 import urllib
+import warnings
 from datetime import timedelta
 
 import iptools
@@ -10,7 +11,8 @@ from sentry_sdk.integrations.celery import CeleryIntegration
 from sentry_sdk.integrations.django import DjangoIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
 
-from django.utils.translation import ugettext_lazy as _
+from django.utils.deprecation import RemovedInDjango40Warning
+from django.utils.translation import gettext_lazy as _
 
 from celery.schedules import crontab
 
@@ -40,6 +42,8 @@ TESTING = sys.argv[1:2] == ["test"]
 if TESTING:
     PASSWORD_HASHERS = ("django.contrib.auth.hashers.MD5PasswordHasher",)
     DEBUG = False
+    # installed here, not in the test runner, because models and urls emit these warnings during django.setup()
+    warnings.filterwarnings("error", category=RemovedInDjango40Warning, module=r"temba\.")
 
 ADMINS = (("RapidPro", "code@yourdomain.io"),)
 MANAGERS = ADMINS

@@ -694,18 +694,18 @@ class ContactsWithMessagesView(APIViewMixin, APIView):
         if not start_dt:
             d = parse_date(start_date)
             if d:
-                start_dt = dt.datetime.combine(d, dt.time.min, tzinfo=timezone.utc)
+                start_dt = dt.datetime.combine(d, dt.time.min, tzinfo=dt.timezone.utc)
         if not end_dt:
             d = parse_date(end_date)
             if d:
-                end_dt = dt.datetime.combine(d, dt.time.max, tzinfo=timezone.utc)
+                end_dt = dt.datetime.combine(d, dt.time.max, tzinfo=dt.timezone.utc)
         if not start_dt or not end_dt:
             return Response({"error": "Invalid date format. Use YYYY-MM-DD or ISO 8601 with timezone."}, status=400)
         # If parsed datetimes are naive, make them UTC
         if timezone.is_naive(start_dt):
-            start_dt = timezone.make_aware(start_dt, timezone.utc)
+            start_dt = timezone.make_aware(start_dt, dt.timezone.utc)
         if timezone.is_naive(end_dt):
-            end_dt = timezone.make_aware(end_dt, timezone.utc)
+            end_dt = timezone.make_aware(end_dt, dt.timezone.utc)
 
         # Take only contacts with messages in the period, then paginate
         contacts_with_msgs_qs = (

@@ -1,3 +1,7 @@
+3.115.6
+----------
+* chore: prepare for Django 4.2 by replacing APIs removed in Django 4.0 (stage 0)
+
 3.115.5
 ----------
 * fix: (security) events endpoint errors no longer include internal failure details, and the events health check requires the same API authentication as the events endpoint
