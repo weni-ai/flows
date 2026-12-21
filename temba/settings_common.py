@@ -318,7 +318,6 @@ INSTALLED_APPS = (
     "compressor",
     # smartmin
     "smartmin",
-    "smartmin.csv_imports",
     "smartmin.users",
     # django-timezone-field
     "timezone_field",
@@ -751,7 +750,6 @@ GROUP_PERMISSIONS = {
         "contacts.contactfield.*",
         "contacts.contactgroup.*",
         "contacts.contactimport.*",
-        "csv_imports.importtask.*",
         "globals.global.*",
         "ivr.ivrcall.*",
         "locations.adminboundary_alias",
@@ -891,7 +889,6 @@ GROUP_PERMISSIONS = {
         "contacts.contactfield.*",
         "contacts.contactgroup.*",
         "contacts.contactimport.*",
-        "csv_imports.importtask.*",
         "ivr.ivrcall.*",
         "globals.global_api",
         "locations.adminboundary_alias",
