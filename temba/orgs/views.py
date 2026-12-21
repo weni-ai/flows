@@ -37,7 +37,7 @@ from django.contrib import messages
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.models import Group, User
 from django.contrib.auth.password_validation import validate_password
-from django.contrib.auth.views import LoginView as AuthLoginView
+from django.contrib.auth.views import LoginView as AuthLoginView, LogoutView as AuthLogoutView
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError
@@ -79,6 +79,8 @@ from temba.utils.views import ComponentFormMixin, NonAtomicMixin, RequireRecentA
 
 from .models import BackupToken, Invitation, Org, OrgCache, OrgRole, TopUp, get_stripe_credentials
 from .tasks import apply_topups_task
+
+logger = logging.getLogger(__name__)
 
 # session key for storing a two-factor enabled user's id once we've checked their password
 TWO_FACTOR_USER_SESSION_KEY = "_two_factor_user_id"
@@ -503,6 +505,24 @@ class LoginView(Login):
 
         user.record_auth()
         return super().form_valid(form)
+
+
+class LogoutView(AuthLogoutView):
+    """
+    Logs logouts made via GET, to find who still relies on them before Django stops accepting them.
+    """
+
+    def dispatch(self, request, *args, **kwargs):
+        if request.method == "GET":
+            # the referer is client input, so only its host is logged and a malformed one is ignored
+            try:
+                referer_host = urlparse(request.META.get("HTTP_REFERER", "")).hostname
+            except ValueError:
+                referer_host = None
+
+            logger.info("logout via GET", extra={"referer_host": referer_host})
+
+        return super().dispatch(request, *args, **kwargs)
 
 
 class BaseTwoFactorView(AuthLoginView):

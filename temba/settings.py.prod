@@ -268,9 +268,17 @@ LOGGING = {
     "version": 1,
     "disable_existing_loggers": env("DISABLE_LOG", default=True),
     "root": {"level": "WARNING", "handlers": ["console"]},
-    "formatters": {"verbose": {"format": "%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s"}},
+    "formatters": {
+        "verbose": {"format": "%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s"},
+        "referer_host": {
+            "()": "temba.utils.log.RefererHostFormatter",
+            "format": "%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s",
+        },
+    },
     "handlers": {
         "console": {"level": "DEBUG", "class": "logging.StreamHandler", "formatter": "verbose"},
+        # the root logger stays at WARNING, so the GET logout log needs a handler of its own to be emitted
+        "logout": {"level": "INFO", "class": "logging.StreamHandler", "formatter": "referer_host"},
         "elasticapm": {"level": "WARNING", "class": "elasticapm.contrib.django.handlers.LoggingHandler"},
         "null": {"class": "logging.NullHandler"},
     },
@@ -284,6 +292,7 @@ LOGGING = {
         # OIDC
         "mozilla_django_oidc": {"level": "DEBUG", "handlers": ["console"], "propagate": False},
         "weni_django_oidc": {"level": "DEBUG", "handlers": ["console"], "propagate": False},
+        "temba.orgs.views": {"level": "INFO", "handlers": ["logout"], "propagate": False},
     },
 }
 
