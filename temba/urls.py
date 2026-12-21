@@ -10,6 +10,7 @@ from celery.signals import worker_process_init
 
 from temba.api.prometheus.metrics import metrics_view
 from temba.channels.views import register, sync
+from temba.orgs.views import LogoutView
 from temba.utils.analytics import init_analytics
 
 from .views import WeniRedirect
@@ -45,6 +46,8 @@ urlpatterns = [
     re_path(r"^relayers/relayer/sync/(\d+)/$", sync, {}, "sync"),
     path("relayers/relayer/register/", register, {}, "register"),
     re_path(r"users/user/forget/", RedirectView.as_view(pattern_name="orgs.user_forget", permanent=True)),
+    # must come before the smartmin include to take precedence over its logout route
+    path("users/logout/", LogoutView.as_view(), name="users.user_logout"),
     path("users/", include("smartmin.users.urls")),
     path("imports/", include("smartmin.csv_imports.urls")),
     path("assets/", include("temba.assets.urls")),

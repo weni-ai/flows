@@ -1,4 +1,6 @@
 import io
+import logging
+import re
 import smtplib
 from datetime import timedelta
 from decimal import Decimal
@@ -5211,6 +5213,101 @@ class BackupTokenTest(TembaTest):
         self.assertEqual(10, len(new_admin_tokens))
         self.assertNotEqual([t.token for t in admin_tokens], [t.token for t in new_admin_tokens])
         self.assertEqual(10, self.admin.backup_tokens.count())
+
+
+class LogoutTest(TembaTest):
+    def setUp(self):
+        super().setUp()
+
+        self.logout_url = reverse("users.user_logout")
+
+    def _assert_served_by_flows_logout(self, response):
+        view_class = response.resolver_match.func.view_class
+        self.assertEqual("temba.orgs.views.LogoutView", f"{view_class.__module__}.{view_class.__qualname__}")
+
+    def test_post_logs_out(self):
+        cases = (
+            ({"next": "/users/login"}, "/users/login"),
+            ({"next": "https://evil.example/"}, "/users/logout/"),
+            ({}, "/"),
+        )
+
+        for data, expected_location in cases:
+            with self.subTest(data=data):
+                self.login(self.admin)
+                self.assertIn("_auth_user_id", self.client.session)
+
+                with self.assertNoLogs("temba.orgs.views", "INFO"):
+                    response = self.client.post(self.logout_url, data)
+
+                self.assertEqual(302, response.status_code)
+                self.assertEqual(expected_location, response.headers["Location"])
+                self.assertNotIn("_auth_user_id", self.client.session)
+                self._assert_served_by_flows_logout(response)
+
+    def test_nav_sign_out_link_is_posterized(self):
+        self.login(self.admin)
+        response = self.client.get(reverse("msgs.msg_inbox"))
+        self.assertEqual(200, response.status_code)
+
+        html = response.content.decode()
+        links = [
+            tag
+            for tag in re.findall(r"<a\b[^>]*>", html)
+            if re.search(r"""\bhref=(["'])/users/logout/\?next=/users/login\1""", tag)
+        ]
+        self.assertEqual(1, len(links))
+        self.assertRegex(links[0], r"""\bclass=(["'])(?:[^"']*\s)?posterize(?:\s[^"']*)?\1""")
+
+        # the form which the posterize handler submits, with its CSRF token
+        self.assertRegex(
+            html, r"""(?s)<form\b[^>]*\bid=(["'])posterizer\1[^>]*>(?:(?!</form>).)*csrfmiddlewaretoken"""
+        )
+
+    def test_get_logs_out_and_is_logged(self):
+        # attributes every log record has, so that what is left is what the view added
+        standard_attrs = {*logging.makeLogRecord({}).__dict__, "message", "asctime"}
+
+        cases = (
+            ("https://user:secret@Connect.Example.com:8443/path?token=abc", "connect.example.com"),
+            (None, None),
+            ("http://[::1", None),
+        )
+
+        for referer, expected_host in cases:
+            with self.subTest(referer=referer):
+                self.login(self.admin)
+                headers = {} if referer is None else {"HTTP_REFERER": referer}
+
+                with self.assertLogs("temba.orgs.views", "INFO") as logs:
+                    response = self.client.get(f"{self.logout_url}?next=/users/login", **headers)
+
+                self.assertEqual(302, response.status_code)
+                self.assertEqual("/users/login", response.headers["Location"])
+                self.assertNotIn("_auth_user_id", self.client.session)
+                self._assert_served_by_flows_logout(response)
+
+                self.assertEqual(1, len(logs.records))
+                record = logs.records[0]
+                self.assertEqual("INFO", record.levelname)
+                self.assertEqual("logout via GET", record.getMessage())
+
+                extra = {key: value for key, value in record.__dict__.items() if key not in standard_attrs}
+                self.assertEqual({"referer_host": expected_host}, extra)
+
+                # the port is matched with its colon because timestamps and thread ids could contain the bare digits
+                for private in ("secret", "token", "/path", ":8443", self.admin.username, self.admin.email):
+                    self.assertNotIn(private, str(record.__dict__))
+
+    def test_post_without_csrf_is_rejected(self):
+        client = self.client_class(enforce_csrf_checks=True)
+        client.force_login(self.admin)
+
+        response = client.post(self.logout_url, {"next": "/users/login"})
+
+        self.assertEqual(403, response.status_code)
+        self.assertIn("_auth_user_id", client.session)
+        self._assert_served_by_flows_logout(response)
 
 
 class UserCRUDLTestCase(TembaTest):
