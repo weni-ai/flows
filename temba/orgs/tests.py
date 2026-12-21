@@ -5237,6 +5237,7 @@ class LogoutTest(TembaTest):
                 self.login(self.admin)
                 self.assertIn("_auth_user_id", self.client.session)
 
+                self._logout_log_handler()
                 with self.assertNoLogs("temba.orgs.views", "INFO"):
                     response = self.client.post(self.logout_url, data)
 
@@ -5264,10 +5265,14 @@ class LogoutTest(TembaTest):
             html, r"""(?s)<form\b[^>]*\bid=(["'])posterizer\1[^>]*>(?:(?!</form>).)*csrfmiddlewaretoken"""
         )
 
-    def test_get_logs_out_and_is_logged(self):
-        # attributes every log record has, so that what is left is what the view added
-        standard_attrs = {*logging.makeLogRecord({}).__dict__, "message", "asctime"}
+    def _logout_log_handler(self):
+        # assertLogs enables the logger and swaps its handlers, so the project configuration is checked beforehand
+        logger = logging.getLogger("temba.orgs.views")
+        self.assertTrue(logger.isEnabledFor(logging.INFO))
+        self.assertEqual(1, len(logger.handlers))
+        return logger.handlers[0]
 
+    def test_get_logs_out_and_is_logged(self):
         cases = (
             ("https://user:secret@Connect.Example.com:8443/path?token=abc", "connect.example.com"),
             (None, None),
@@ -5279,6 +5284,7 @@ class LogoutTest(TembaTest):
                 self.login(self.admin)
                 headers = {} if referer is None else {"HTTP_REFERER": referer}
 
+                handler = self._logout_log_handler()
                 with self.assertLogs("temba.orgs.views", "INFO") as logs:
                     response = self.client.get(f"{self.logout_url}?next=/users/login", **headers)
 
@@ -5291,13 +5297,17 @@ class LogoutTest(TembaTest):
                 record = logs.records[0]
                 self.assertEqual("INFO", record.levelname)
                 self.assertEqual("logout via GET", record.getMessage())
+                self.assertEqual(expected_host, record.referer_host)
 
-                extra = {key: value for key, value in record.__dict__.items() if key not in standard_attrs}
-                self.assertEqual({"referer_host": expected_host}, extra)
+                # the line as the handler writes it, which is what reaches the application log
+                line = handler.format(record)
+                self.assertTrue(line.endswith(f" logout via GET referer_host={expected_host}"), line)
 
-                # the port is matched with its colon because timestamps and thread ids could contain the bare digits
-                for private in ("secret", "token", "/path", ":8443", self.admin.username, self.admin.email):
-                    self.assertNotIn(private, str(record.__dict__))
+                # ids, timestamps and the host itself are left out because they could contain the same characters
+                rest = line.replace(f"referer_host={expected_host}", "").replace(str(record.process), "")
+                rest = rest.replace(str(record.thread), "").replace(record.asctime, "")
+                for private in ("secret", "token", "Connect", "/path", "8443", self.admin.username, self.admin.email):
+                    self.assertNotIn(private, rest)
 
     def test_post_without_csrf_is_rejected(self):
         client = self.client_class(enforce_csrf_checks=True)

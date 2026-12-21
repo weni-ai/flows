@@ -44,3 +44,4 @@ Ver a seção "Registro `logout via GET`" da [spec](../spec.md). Exemplo de requ
 
 - `GET /users/logout/?next=/users/login` com `Referer: https://user:secret@Connect.Example.com:8443/path?token=abc`
 - registro: mensagem `logout via GET`, `referer_host="connect.example.com"`, sem nenhum outro campo de `extra`.
+- linha emitida: a linha do formatter `verbose` terminando em ` logout via GET referer_host=connect.example.com`.

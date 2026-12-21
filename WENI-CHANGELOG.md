@@ -1,3 +1,7 @@
+3.116.2
+----------
+* fix: (security) the "sign out" link logs out via POST with CSRF protection, and logouts still made via GET are logged with only the referer host
+
 3.116.1
 ----------
 * chore: prepare for Django 4.2 by replacing APIs removed in Django 4.0 (stage 0)

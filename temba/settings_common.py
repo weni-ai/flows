@@ -369,9 +369,17 @@ LOGGING = {
     "version": 1,
     "disable_existing_loggers": True,
     "root": {"level": "WARNING", "handlers": ["console"]},
-    "formatters": {"verbose": {"format": "%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s"}},
+    "formatters": {
+        "verbose": {"format": "%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s"},
+        "referer_host": {
+            "()": "temba.utils.log.RefererHostFormatter",
+            "format": "%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s",
+        },
+    },
     "handlers": {
         "console": {"level": "DEBUG", "class": "logging.StreamHandler", "formatter": "verbose"},
+        # the root logger stays at WARNING, so the GET logout log needs a handler of its own to be emitted
+        "logout": {"level": "INFO", "class": "logging.StreamHandler", "formatter": "referer_host"},
         "null": {"class": "logging.NullHandler"},
     },
     "loggers": {
@@ -381,6 +389,7 @@ LOGGING = {
         "temba.formax": {"level": "DEBUG" if DEBUG else "ERROR", "handlers": ["console"], "propagate": False},
         # Enables temba.conversion_events.* loggers under disable_existing_loggers=True (see assertLogs in tests).
         "temba.conversion_events": {"level": "INFO", "handlers": ["console"], "propagate": False},
+        "temba.orgs.views": {"level": "INFO", "handlers": ["logout"], "propagate": False},
     },
 }
 

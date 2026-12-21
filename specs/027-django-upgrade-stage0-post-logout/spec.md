@@ -51,11 +51,13 @@ Alternativas rejeitadas:
 - `temba/urls.py`: rota `users/logout/` imediatamente antes de `path("users/", include("smartmin.users.urls"))`.
 - `templates/includes/nav.haml:247`: classe `posterize` no link "sign out".
 - `temba/orgs/tests.py`: `LogoutTest`.
+- `temba/settings_common.py` e `temba/settings.py.prod`: o `LOGGING` ganha o logger `temba.orgs.views` em nível `INFO`, com handler e formatter próprios. Sem isso o log não sai: o logger raiz fica em `WARNING`, e o formatter `verbose` descarta campos de `extra`. `settings.py.prod` substitui o `LOGGING` inteiro, por isso a mesma entrada vai nos dois arquivos.
+- `temba/utils/log.py` (novo): `RefererHostFormatter`, que acrescenta `referer_host=<host>` à linha dos registros que trazem o campo e deixa os demais registros do mesmo logger como estão.
 - `WENI-CHANGELOG.md`: um bullet `fix` sob a próxima versão, marcado como mudança de segurança.
 
 **Não muda**:
 
-- Nenhuma dependência, migration ou setting.
+- Nenhuma dependência ou migration. Em settings, só a entrada de `LOGGING` descrita acima.
 - O trecho comentado de `temba/orgs/views.py:3197-3208` (link de logout do menu do SPA, dentro de uma string comentada) e o `logger` local da linha 1309.
 - O ramo `orgs.org_service` do nav, que já usa `posterize`.
 - Qualquer template HAML além de `includes/nav.haml`.
@@ -135,6 +137,7 @@ Estados: **autenticada** (a sessão tem `_auth_user_id`) e **encerrada** (sem `_
 | nível | `INFO` | |
 | mensagem | `logout via GET` | Literal fixo, sem interpolação. |
 | `referer_host` (em `extra`) | `str` em minúsculas ou `None` | `urlparse(request.META.get("HTTP_REFERER", "")).hostname`, que descarta usuário, senha, porta, caminho e query. É `None` sem `Referer` ou com `ValueError` do `urlparse`. |
+| saída | linha do formatter `verbose` seguida de ` referer_host=<host>` | logger `temba.orgs.views` em `INFO`, handler próprio, `propagate: False`, em `settings_common.py` e `settings.py.prod`. |
 
 ### Implementação, na ordem
 
@@ -160,7 +163,7 @@ Commits (até 50 caracteres): `fix: log out via post with csrf` (testes e implem
 | helper `_assert_served_by_flows_logout(response)` | compara `f"{view_class.__module__}.{view_class.__qualname__}"`, com `view_class = response.resolver_match.func.view_class`, com `"temba.orgs.views.LogoutView"`, só por texto | a rota é atendida pela view do Flows | FR-002 |
 | `test_post_logs_out` | `login(self.admin)` e POST em `reverse("users.user_logout")`, três vezes: `next=/users/login`, `next=https://evil.example/` e sem `next`, com novo login antes de cada uma; `assertNoLogs("temba.orgs.views", "INFO")` | 302 para `/users/login`, para `/users/logout/` e para `/`; `_auth_user_id` fora da sessão; o helper | AC-1, FR-002 |
 | `test_nav_sign_out_link_is_posterized` | `login(self.admin)` e GET em `reverse("msgs.msg_inbox")` | com regex sobre o HTML, o `<a>` cujo `href` é `/users/logout/?next=/users/login` tem a classe `posterize`; a página tem `id="posterizer"` (ou com aspas simples, conforme a saída do hamlpy) e `csrfmiddlewaretoken` | AC-1, FR-001 |
-| `test_get_logs_out_and_is_logged` | `login(self.admin)`; em `assertLogs("temba.orgs.views", "INFO")`, GET com `?next=/users/login` e `HTTP_REFERER="https://user:secret@Connect.Example.com:8443/path?token=abc"`; depois GET sem `Referer` e GET com `HTTP_REFERER="http://[::1"` | 302 para `/users/login` e sessão encerrada; um registro com `getMessage() == "logout via GET"` e `referer_host == "connect.example.com"`; `secret`, `token`, `/path`, `8443`, username e e-mail ausentes de `str(record.__dict__)`; `referer_host is None` nos outros dois GETs, sem 500; o helper | AC-2, FR-003 |
+| `test_get_logs_out_and_is_logged` | antes de cada GET, confere que o logger `temba.orgs.views` aceita `INFO` e tem um handler na configuração do projeto; `login(self.admin)`; em `assertLogs("temba.orgs.views", "INFO")`, GET com `?next=/users/login` e `HTTP_REFERER="https://user:secret@Connect.Example.com:8443/path?token=abc"`; depois GET sem `Referer` e GET com `HTTP_REFERER="http://[::1"` | 302 para `/users/login` e sessão encerrada; um registro com `getMessage() == "logout via GET"` e `referer_host == "connect.example.com"`; a linha formatada pelo handler termina em `logout via GET referer_host=connect.example.com`; fora ids de processo e thread, horário e o próprio host, a linha não contém `secret`, `token`, `Connect`, `/path`, `8443`, username nem e-mail; `referer_host is None` nos outros dois GETs, sem 500; o helper | AC-2, FR-003 |
 | `test_post_without_csrf_is_rejected` | `client = self.client_class(enforce_csrf_checks=True)`, `client.force_login(self.admin)` e POST com `{"next": "/users/login"}`, sem token | 403; `_auth_user_id` continua na sessão; o helper | AC-3, FR-004 |
 
 **Testes existentes que fecham os critérios**: `temba.orgs` (login, convites e permissões) e `temba.utils.tests.HamlTemplatesCompileTest` (025, com o `nav.haml` alterado), mais a suíte completa (AC-4).
@@ -192,7 +195,7 @@ SDD Lite: esta seção é o Constitution Check. O preset `vtex-cx-engineering` n
 |-----------|--------------------------|
 | I. Version Control and Review | Um PR com review e CI verde, com spec própria (024 FR-001). |
 | II. Security and Secrets | Nenhuma dependência nova. O logout passa a usar POST com CSRF, o que fecha o logout forçado por páginas de terceiros. |
-| III. Observability | Log estruturado `logout via GET` só com o host do `Referer`, sem dado pessoal (FR-003). |
+| III. Observability | Log estruturado `logout via GET` só com o host do `Referer`, sem dado pessoal (FR-003). O logger, o handler e o formatter em `LOGGING` fazem a linha chegar à saída com o host. |
 | IV. Versioned Contracts | A rota de logout é uma tela de sessão, não um contrato público. O comportamento dela fica fixado em [contracts/users-logout.behavior.md](contracts/users-logout.behavior.md). Sem migration. |
 | V. Specification Traceability | Abre com `## Origin Without Product Spec`, cita a 024 como contexto, e cada AC aponta para um teste. |
 | VI. No Silent Divergence | Não se aplica: não há Product Spec. A FR-008 da 024 está coberta pela FR-001. |
@@ -205,5 +208,5 @@ SDD Lite: esta seção é o Constitution Check. O preset `vtex-cx-engineering` n
 | XIII. Diagnosable Errors | Não muda o que vai para o Sentry. |
 | XIV. Tests Exercise Flows | Os testes passam pela rota real (POST, GET e POST sem CSRF) e pela página com o nav, e foram escritos antes da implementação. |
 | XV. Explicit Over Clever | A rota é declarada explicitamente antes do include, com o motivo num comentário. O log fica na view, não num middleware. |
-| XVI. Contained Changes | Uma view, uma rota, uma linha de template e os testes. Nenhum outro template muda. |
+| XVI. Contained Changes | Uma view, uma rota, uma linha de template, os testes e a entrada de `LOGGING` com o formatter que o log exige. Nenhum outro template muda. |
 | XVII. Explicit, Scoped Authorization | A rota de logout é de sessão do próprio usuário. Nenhuma permissão de recurso muda. |
