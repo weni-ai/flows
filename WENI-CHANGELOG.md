@@ -1,3 +1,7 @@
+3.116.3
+----------
+* chore: remove /imports/ (app smartmin.csv_imports, sem uso)
+
 3.116.2
 ----------
 * fix: (security) the "sign out" link logs out via POST with CSRF protection, and logouts still made via GET are logged with only the referer host
