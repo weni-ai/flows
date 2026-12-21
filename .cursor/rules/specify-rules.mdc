@@ -5,5 +5,5 @@ alwaysApply: true
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan
-at specs/027-django-upgrade-stage0-post-logout/spec.md
+at specs/028-django-upgrade-stage0-remove-csv-imports/spec.md
 <!-- SPECKIT END -->

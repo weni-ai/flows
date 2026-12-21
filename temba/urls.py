@@ -49,7 +49,6 @@ urlpatterns = [
     # must come before the smartmin include to take precedence over its logout route
     path("users/logout/", LogoutView.as_view(), name="users.user_logout"),
     path("users/", include("smartmin.users.urls")),
-    path("imports/", include("smartmin.csv_imports.urls")),
     path("assets/", include("temba.assets.urls")),
     path("jsi18n/", JavaScriptCatalog.as_view(domain="django"), name="django.views.i18n.javascript_catalog"),
     re_path(r"^redirect/", WeniRedirect.as_view(), {}, "weni.redirect"),

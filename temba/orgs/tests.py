@@ -11,16 +11,19 @@ import pytz
 import stripe
 import stripe.error
 from bs4 import BeautifulSoup
+from smartmin.management import check_all_group_permissions
 from smartmin.users.models import FailedLogin, RecoveryToken
 
+from django.apps import apps
 from django.conf import settings
-from django.contrib.auth.models import Group, User
+from django.contrib.auth.models import Group, Permission, User
+from django.contrib.contenttypes.models import ContentType
 from django.core import mail
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test.utils import override_settings
-from django.urls import reverse
+from django.urls import NoReverseMatch, reverse
 from django.utils import timezone
 
 from temba import mailroom
@@ -5459,3 +5462,56 @@ class UserCRUDLTestCase(TembaTest):
         # check content
         with private_file_storage.open(path) as f:
             self.assertEqual(f.read(), b"audio content")
+
+
+class CsvImportsRemovedTest(TembaTest):
+    def test_imports_routes_are_gone(self):
+        self.assertNotIn("smartmin.csv_imports", settings.INSTALLED_APPS)
+
+        paths = ("/imports/", "/imports/importtask/", "/imports/importtask/read/1/")
+        for path in paths:
+            response = self.client.get(path)
+            self.assertEqual(404, response.status_code, path)
+
+        self.login(self.superuser)
+        for path in paths:
+            response = self.client.get(path)
+            self.assertEqual(404, response.status_code, path)
+
+        with self.assertRaises(NoReverseMatch):
+            reverse("csv_imports.importtask_list")
+
+    def test_group_permissions_load_without_csv_imports(self):
+        content_type, _ = ContentType.objects.get_or_create(app_label="csv_imports", model="importtask")
+        permission, _ = Permission.objects.get_or_create(
+            content_type=content_type,
+            codename="importtask_list",
+            defaults={"name": "Can list import task"},
+        )
+        administrators = Group.objects.get(name="Administrators")
+        administrators.permissions.add(permission)
+
+        before = {}
+        for group in Group.objects.all():
+            before[group.pk] = {f"{perm.content_type.app_label}.{perm.codename}" for perm in group.permissions.all()}
+
+        check_all_group_permissions(sender=apps.get_app_config("airtime"))
+
+        after_administrators = {
+            f"{perm.content_type.app_label}.{perm.codename}"
+            for perm in Group.objects.get(name="Administrators").permissions.all()
+        }
+        self.assertNotIn("csv_imports.importtask_list", after_administrators)
+
+        for group in Group.objects.all():
+            after = {f"{perm.content_type.app_label}.{perm.codename}" for perm in group.permissions.all()}
+            saved_without_csv_imports = {perm for perm in before[group.pk] if not perm.startswith("csv_imports.")}
+            after_without_csv_imports = {perm for perm in after if not perm.startswith("csv_imports.")}
+            self.assertEqual(saved_without_csv_imports, after_without_csv_imports)
+            self.assertFalse(
+                group.permissions.filter(content_type__app_label="smartmin", content_type__model="importtask").exists()
+            )
+
+        for permissions in settings.GROUP_PERMISSIONS.values():
+            for permission_name in permissions:
+                self.assertFalse(permission_name.startswith("csv_imports."), permission_name)
