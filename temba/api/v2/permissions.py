@@ -1,6 +1,7 @@
 from rest_framework import status
 from rest_framework.exceptions import APIException
 from rest_framework.permissions import BasePermission
+from weni.internal.models import Project
 
 from django.contrib.auth import get_user_model
 from django.core import exceptions as django_exceptions
@@ -104,6 +105,39 @@ class IsUserInOrg(BasePermission):
         if not self.allowed_roles:
             return org.has_user(user)
         return org.get_users(roles=list(self.allowed_roles)).filter(id=user.id).exists()
+
+
+class IsProjectMemberWithProjectUUID(IsUserInOrg):
+    """
+    Membership in the org of the project named by one required project_uuid query parameter. The project is resolved
+    through the unique Project.project_uuid, not the nullable Org.proj_uuid mirror. A missing, repeated, malformed,
+    unknown or foreign project is the same denial, so a caller cannot learn whether a project exists.
+    """
+
+    def has_permission(self, request, view):
+        if not getattr(request.user, "is_authenticated", False):
+            return False
+
+        values = request.query_params.getlist("project_uuid")
+        if len(values) != 1 or not values[0].strip():
+            return False
+
+        project_uuid = self._get_project_uuid(request, view)
+        if not project_uuid:
+            return False
+
+        try:
+            project = Project.objects.select_related("org_ptr").get(project_uuid=project_uuid)
+        except (Project.DoesNotExist, django_exceptions.ValidationError, ValueError):
+            return False
+
+        user = self._get_user_for_membership_check(request)
+        if not user or not self._user_is_allowed(project.org, user):
+            return False
+
+        setattr(request, "org", project.org)
+        setattr(request, "project_uuid", str(project.project_uuid))
+        return True
 
 
 class CanDownloadOrgMedia(IsUserInOrg):

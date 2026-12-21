@@ -1,3 +1,8 @@
+3.117.0
+----------
+* feat: contacts_elastic returns contact fields by key, and accepts repeatable uuid and case-insensitive fields JSON filters with a top-level next link
+* fix: (security) contacts_elastic requires project membership, returning 403 for non-members or unknown projects, and 503 without internal details when search fails
+
 3.116.0
 ----------
 * feat: add WASellerRoomPending model, ticket attendance index, and database migrations- #946
