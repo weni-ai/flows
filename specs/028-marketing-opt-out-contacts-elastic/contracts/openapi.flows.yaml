@@ -1,0 +1,511 @@
+openapi: 3.1.0
+info:
+  title: Flows Contacts API (uso pelo opt-out de marketing do Live Desk)
+  version: 1.0.0
+  summary: Recursos do Flows que o chats-engine e o chats-webapp usam para ler e escrever o campo de contato `marketing_opt_in`.
+  description: |
+    Produtor: Flows (fora dos submodules; dono nomeado em `architecture.md`,
+    External dependencies). Consumidores: engineering/chats-engine e
+    engineering/chats-webapp.
+
+    Este arquivo **não** redefine a API do Flows. Ele fixa só o subconjunto
+    de que o Live Desk depende, para que os dois lados gerem mocks e testes:
+
+    - `contacts.json` (`GET` e `POST`) e `fields.json` (`GET` e `POST`):
+      recursos **existentes** da API v2 do Flows, usados pelo chats-engine
+      com o token do projeto (`Project.flows_authorization`). Nada muda
+      neles. Os formatos abaixo seguem o uso atual do chats-engine
+      (`FlowRESTClient`); campos não listados passam sem mudança.
+    - `contacts_elastic.json` (`GET`): recurso existente, chamado hoje pelo
+      chats-webapp na aba "Todos os contatos". Recebe uma **mudança aditiva**,
+      feita pelo time do Flows e fora do escopo de implementação do Live
+      Desk (AD-005):
+      1. cada contato de `results` passa a trazer `fields`, com os campos de
+         contato por chave (ex.: `marketing_opt_in`);
+      2. novo filtro `uuid`, repetível, para restringir a busca a uma lista
+         de contatos;
+      3. novo filtro `fields`, um objeto JSON de chave e valor, em que a
+         comparação do valor **não diferencia maiúsculas de minúsculas**
+         (`{"marketing_opt_in": "false"}` também encontra `False` e
+         `FALSE`, FR-006).
+
+    Referência: `specs/008-marketing-opt-out/architecture.md`.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: https://flows.weni.ai
+    description: Produção (`FLOWS_API_URL` no chats-engine e no chats-webapp)
+tags:
+  - name: contacts
+    description: Contatos e campos de contato (existentes).
+  - name: contacts-elastic
+    description: Busca de contatos (existente, com delta).
+paths:
+  /api/v2/contacts.json:
+    get:
+      tags: [contacts]
+      operationId: flowsGetContact
+      summary: Lê um contato por UUID (existente)
+      description: |
+        Usado pelo `GET /v1/room/{room_uuid}/marketing_opt_out/` do chats-engine,
+        com `uuid = room.contact.external_id`, no projeto do Flows dono do
+        contato (AD-003). Lista vazia significa contato inexistente no
+        projeto.
+      security:
+        - projectToken: []
+      parameters:
+        - $ref: '#/components/parameters/ContactUuidQuery'
+      responses:
+        '200':
+          description: Lista com zero ou um contato.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactsPage'
+              examples:
+                optedOut:
+                  value:
+                    next: null
+                    previous: null
+                    results:
+                      - uuid: 6b1d3f0e-2c4a-4d8e-9a51-0f2b7c9e1a10
+                        name: Maria Silva
+                        urns: ['whatsapp:5581999990001']
+                        fields:
+                          marketing_opt_in: 'false'
+                          cidade: Recife
+                noField:
+                  summary: Campo inexistente ou vazio no contato
+                  value:
+                    next: null
+                    previous: null
+                    results:
+                      - uuid: 6b1d3f0e-2c4a-4d8e-9a51-0f2b7c9e1a10
+                        name: Maria Silva
+                        urns: ['whatsapp:5581999990001']
+                        fields:
+                          cidade: Recife
+                notFound:
+                  value:
+                    next: null
+                    previous: null
+                    results: []
+        '401':
+          $ref: '#/components/responses/FlowsAuthError'
+        '403':
+          $ref: '#/components/responses/FlowsAuthError'
+    post:
+      tags: [contacts]
+      operationId: flowsUpdateContactFields
+      summary: Atualiza campos de um contato existente (existente)
+      description: |
+        Usado pelo `PUT /v1/room/{room_uuid}/marketing_opt_out/`, com `uuid =
+        room.contact.external_id`, depois de garantir que o campo existe
+        (`fields.json`, AD-006). Grava o valor absoluto, então repetir a
+        chamada tem o mesmo efeito. Chave de campo inexistente no projeto é
+        recusada com `400`.
+      security:
+        - projectToken: []
+      parameters:
+        - $ref: '#/components/parameters/ContactUuidQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fields]
+              properties:
+                fields:
+                  type: object
+                  additionalProperties:
+                    type: string
+            examples:
+              block:
+                value:
+                  fields:
+                    marketing_opt_in: 'false'
+              unblock:
+                value:
+                  fields:
+                    marketing_opt_in: 'true'
+      responses:
+        '200':
+          description: Contato atualizado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Contact'
+              examples:
+                updated:
+                  value:
+                    uuid: 6b1d3f0e-2c4a-4d8e-9a51-0f2b7c9e1a10
+                    name: Maria Silva
+                    urns: ['whatsapp:5581999990001']
+                    fields:
+                      marketing_opt_in: 'false'
+        '400':
+          description: Corpo inválido, por exemplo chave de campo inexistente no projeto.
+          content:
+            application/json:
+              schema:
+                type: object
+              examples:
+                invalidField:
+                  value:
+                    fields:
+                      - 'Invalid contact field key: marketing_opt_in'
+        '401':
+          $ref: '#/components/responses/FlowsAuthError'
+        '403':
+          $ref: '#/components/responses/FlowsAuthError'
+  /api/v2/fields.json:
+    get:
+      tags: [contacts]
+      operationId: flowsGetContactField
+      summary: Lê um campo de contato do projeto por chave (existente)
+      description: |
+        Usado pelo chats-engine antes de gravar o opt-out, para saber se o
+        campo `marketing_opt_in` já existe no projeto (AD-006).
+      security:
+        - projectToken: []
+      parameters:
+        - name: key
+          in: query
+          required: true
+          schema:
+            type: string
+            const: marketing_opt_in
+      responses:
+        '200':
+          description: Lista com zero ou um campo.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FieldsPage'
+              examples:
+                exists:
+                  value:
+                    next: null
+                    previous: null
+                    results:
+                      - key: marketing_opt_in
+                        label: marketing_opt_in
+                        value_type: text
+                missing:
+                  value:
+                    next: null
+                    previous: null
+                    results: []
+        '401':
+          $ref: '#/components/responses/FlowsAuthError'
+        '403':
+          $ref: '#/components/responses/FlowsAuthError'
+    post:
+      tags: [contacts]
+      operationId: flowsCreateContactField
+      summary: Cria um campo de contato no projeto (existente)
+      description: |
+        Usado pelo chats-engine quando `GET fields.json?key=marketing_opt_in`
+        volta vazio (FR-014, AD-006). O rótulo `marketing_opt_in` gera a chave
+        `marketing_opt_in`. Se outra escrita criar o campo ao mesmo tempo, o
+        chats-engine trata a recusa por duplicidade como sucesso e segue.
+        Os nomes dos atributos (`label`, `value_type`) seguem a versão da API
+        v2 em produção no Flows e são confirmados com o time do Flows.
+      security:
+        - projectToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label, value_type]
+              properties:
+                label:
+                  type: string
+                  const: marketing_opt_in
+                value_type:
+                  type: string
+                  const: text
+            examples:
+              create:
+                value:
+                  label: marketing_opt_in
+                  value_type: text
+      responses:
+        '201':
+          description: Campo criado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Field'
+              examples:
+                created:
+                  value:
+                    key: marketing_opt_in
+                    label: marketing_opt_in
+                    value_type: text
+        '400':
+          description: Campo já existe (criação concorrente) ou corpo inválido.
+          content:
+            application/json:
+              schema:
+                type: object
+              examples:
+                duplicate:
+                  value:
+                    label:
+                      - This field must be unique.
+        '401':
+          $ref: '#/components/responses/FlowsAuthError'
+        '403':
+          $ref: '#/components/responses/FlowsAuthError'
+  /api/v2/contacts_elastic.json:
+    get:
+      tags: [contacts-elastic]
+      operationId: flowsSearchContacts
+      summary: Busca contatos do projeto (existente, com filtros `uuid` e `fields` e `fields` na resposta)
+      description: |
+        Dois usos no Live Desk:
+
+        - **chats-webapp**, aba "Todos os contatos" (uso atual, com `name` ou
+          `number` e `page_size`). Com o delta, cada contato traz `fields`, e
+          o chats-webapp guarda `fields.marketing_opt_in` dos contatos
+          selecionados, só em memória, enquanto o disparo está aberto
+          (AD-005).
+        - **chats-engine**, no `POST
+          /v1/project/{project_uuid}/marketing_opt_out_contacts/` (uso novo),
+          com `project_uuid`, `uuid` repetido (em lotes) e
+          `fields={"marketing_opt_in":"false"}`, repassando o `Authorization`
+          do usuário recebido do chats-webapp. O chats-engine segue `next`
+          até o fim.
+
+        Sem `uuid` e sem `fields`, o comportamento atual não muda. O caminho
+        com barra final (`/contacts_elastic.json/`), usado hoje pelo
+        chats-webapp, continua aceito.
+      security:
+        - userBearer: []
+      parameters:
+        - name: project_uuid
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: name
+          in: query
+          required: false
+          description: Busca por nome (existente).
+          schema:
+            type: string
+        - name: number
+          in: query
+          required: false
+          description: Busca por número do URN (existente).
+          schema:
+            type: string
+        - name: page_size
+          in: query
+          required: false
+          description: Tamanho da página (existente).
+          schema:
+            type: integer
+            minimum: 1
+        - name: uuid
+          in: query
+          required: false
+          description: |
+            Novo. UUID de contato, repetível
+            (`uuid=<a>&uuid=<b>`). Restringe a busca aos contatos listados.
+            O tamanho máximo do lote é combinado com o time do Flows; o
+            chats-engine divide a seleção em lotes desse tamanho.
+          style: form
+          explode: true
+          schema:
+            type: array
+            items:
+              type: string
+              format: uuid
+        - name: fields
+          in: query
+          required: false
+          description: |
+            Novo. Objeto JSON (codificado na URL) de chave de campo e valor.
+            Devolve só contatos cujo campo tem aquele valor, **sem
+            diferenciar maiúsculas de minúsculas**.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: string
+              examples:
+                optedOut:
+                  value:
+                    marketing_opt_in: 'false'
+      responses:
+        '200':
+          description: Contatos encontrados.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ElasticContactsPage'
+              examples:
+                optedOutByUuids:
+                  summary: Uso do chats-engine (uuid + fields)
+                  value:
+                    next: null
+                    results:
+                      - uuid: 6b1d3f0e-2c4a-4d8e-9a51-0f2b7c9e1a10
+                        name: Maria Silva
+                        urns:
+                          - scheme: whatsapp
+                            path: '5581999990001'
+                        fields:
+                          marketing_opt_in: 'false'
+                      - uuid: 1e2d3c4b-5a69-4788-9a0b-c1d2e3f4a5b6
+                        name: ''
+                        urns:
+                          - scheme: whatsapp
+                            path: '5581999990003'
+                        fields:
+                          marketing_opt_in: 'FALSE'
+                listingWithFields:
+                  summary: Uso do chats-webapp (busca por nome), já com `fields`
+                  value:
+                    next: null
+                    results:
+                      - uuid: 9f0c2a7b-5e3d-4b1a-8c6e-2d4f8a0b3c21
+                        name: João Souza
+                        urns:
+                          - scheme: whatsapp
+                            path: '5581999990002'
+                        fields:
+                          marketing_opt_in: null
+                          cidade: Olinda
+        '401':
+          $ref: '#/components/responses/FlowsAuthError'
+        '403':
+          $ref: '#/components/responses/FlowsAuthError'
+components:
+  securitySchemes:
+    projectToken:
+      type: apiKey
+      in: header
+      name: Authorization
+      description: '`Token <Project.flows_authorization>`, como o chats-engine usa hoje.'
+    userBearer:
+      type: http
+      scheme: bearer
+      description: Token OIDC do usuário do Live Desk. O chats-webapp envia direto; o chats-engine repassa o que recebeu.
+  parameters:
+    ContactUuidQuery:
+      name: uuid
+      in: query
+      required: true
+      description: UUID do contato no Flows (`Contact.external_id` no chats-engine).
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    Contact:
+      type: object
+      required: [uuid, fields]
+      properties:
+        uuid:
+          type: string
+          format: uuid
+        name:
+          type: [string, 'null']
+        urns:
+          type: array
+          items:
+            type: string
+            description: URN no formato `<scheme>:<path>`.
+        fields:
+          type: object
+          description: Campos de contato por chave. Chave ausente ou valor `null` equivale a campo vazio.
+          additionalProperties:
+            type: [string, 'null']
+    ContactsPage:
+      type: object
+      required: [results]
+      properties:
+        next:
+          type: [string, 'null']
+        previous:
+          type: [string, 'null']
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/Contact'
+    Field:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+        label:
+          type: string
+        value_type:
+          type: string
+    FieldsPage:
+      type: object
+      required: [results]
+      properties:
+        next:
+          type: [string, 'null']
+        previous:
+          type: [string, 'null']
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/Field'
+    ElasticContact:
+      type: object
+      required: [uuid, urns, fields]
+      properties:
+        uuid:
+          type: string
+          format: uuid
+        name:
+          type: [string, 'null']
+        urns:
+          type: array
+          items:
+            type: object
+            required: [scheme, path]
+            properties:
+              scheme:
+                type: string
+              path:
+                type: string
+        fields:
+          type: object
+          description: Novo. Campos de contato por chave.
+          additionalProperties:
+            type: [string, 'null']
+    ElasticContactsPage:
+      type: object
+      required: [results]
+      properties:
+        next:
+          type: [string, 'null']
+          description: URL da próxima página, ou `null` na última.
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/ElasticContact'
+  responses:
+    FlowsAuthError:
+      description: Token inválido, expirado ou sem acesso ao projeto.
+      content:
+        application/json:
+          schema:
+            type: object
+          examples:
+            invalidToken:
+              value:
+                detail: Invalid token.

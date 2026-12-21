@@ -3889,6 +3889,55 @@ class ContactTest(TembaTest):
         self.assertRaises(AssertionError, joe.get_field_serialized, field_iban)
         self.assertRaises(ValueError, joe.get_field_display, field_iban)
 
+    def test_field_serialize_value(self):
+        self.setUpLocations()
+
+        text = self.create_field("color", "Color")
+        number = self.create_field("weight", "Weight", value_type=ContactField.TYPE_NUMBER)
+        when = self.create_field("registered", "Registered", value_type=ContactField.TYPE_DATETIME)
+        state = self.create_field("state", "State", value_type=ContactField.TYPE_STATE)
+        district = self.create_field("district", "District", value_type=ContactField.TYPE_DISTRICT)
+        ward = self.create_field("ward", "Ward", value_type=ContactField.TYPE_WARD)
+
+        self.assertIsNone(text.serialize_value(None))
+        self.assertIsNone(text.serialize_value({}))
+        self.assertEqual("FALSE", text.serialize_value({"text": "FALSE"}))
+        self.assertEqual(" false ", text.serialize_value({"text": " false ", "number": "0"}))
+        self.assertEqual("", text.serialize_value({"text": ""}))
+        self.assertEqual("12.5", number.serialize_value({"text": "12.50", "number": Decimal("12.50")}))
+        self.assertEqual("7", number.serialize_value({"text": "7", "decimal": "7.000"}))
+        self.assertIsNone(number.serialize_value({"text": "xxx"}))
+
+        self.assertEqual("0.1", number.serialize_value({"text": "0.1", "number": Decimal("0.1")}))
+        self.assertEqual("25", number.serialize_value({"text": "25", "number": 25}))
+
+        self.assertEqual("2014-12-31T03:04:00+02:00", when.serialize_value({"datetime": "2014-12-31T03:04:00+02:00"}))
+        self.assertEqual("Rwanda > Kigali City", state.serialize_value({"state": "Rwanda > Kigali City"}))
+        self.assertEqual(
+            "Rwanda > Kigali City > Gasabo", district.serialize_value({"district": "Rwanda > Kigali City > Gasabo"})
+        )
+        self.assertEqual(
+            "Rwanda > Kigali City > Gasabo > Remera",
+            ward.serialize_value({"ward": "Rwanda > Kigali City > Gasabo > Remera"}),
+        )
+
+        joe = Contact.objects.get(pk=self.joe.pk)
+        self.set_contact_field(joe, "color", "green")
+        self.set_contact_field(joe, "weight", "75.888888")
+        self.set_contact_field(joe, "registered", "2014-12-31T01:04:00Z")
+        self.set_contact_field(joe, "state", "kigali city")
+        self.set_contact_field(joe, "district", "Nyarugenge")
+        self.set_contact_field(joe, "ward", "Kabare")
+
+        for field in (text, number, when, state, district, ward):
+            self.assertEqual(field.serialize_value(joe.get_field_json(field)), joe.get_field_serialized(field))
+
+        self.assertEqual("green", joe.get_field_serialized(text))
+        self.assertEqual("75.888888", joe.get_field_serialized(number))
+        self.assertEqual("2014-12-31T03:04:00+02:00", joe.get_field_serialized(when))
+        self.assertEqual("Rwanda > Kigali City", joe.get_field_serialized(state))
+        self.assertEqual("Rwanda > Kigali City > Nyarugenge", joe.get_field_serialized(district))
+
     def test_set_location_fields(self):
         self.setUpLocations()
 

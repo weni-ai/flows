@@ -757,6 +757,21 @@ class ContactField(SmartModel, DependencyMixin):
             ContactField.EXPORT_TYPE: ContactField.ENGINE_TYPES[self.value_type],
         }
 
+    def serialize_value(self, json_value):
+        """
+        Given the stored value (as a dict) of this field for a contact, returns the value as a string or None
+        """
+        if not json_value:
+            return None
+
+        engine_type = ContactField.ENGINE_TYPES[self.value_type]
+
+        if self.value_type == ContactField.TYPE_NUMBER:
+            dec_value = json_value.get(engine_type, json_value.get("decimal"))
+            return format_number(Decimal(dec_value)) if dec_value is not None else None
+
+        return json_value.get(engine_type)
+
     def get_dependents(self):
         dependents = super().get_dependents()
         dependents["group"] = self.dependent_groups.filter(is_active=True)
@@ -1046,17 +1061,7 @@ class Contact(RequireUpdateFieldsMixin, TembaModel):
         """
         Given the passed in contact field object, returns the value (as a string) for this contact or None.
         """
-        json_value = self.get_field_json(field)
-        if not json_value:
-            return
-
-        engine_type = ContactField.ENGINE_TYPES[field.value_type]
-
-        if field.value_type == ContactField.TYPE_NUMBER:
-            dec_value = json_value.get(engine_type, json_value.get("decimal"))
-            return format_number(Decimal(dec_value)) if dec_value is not None else None
-
-        return json_value.get(engine_type)
+        return field.serialize_value(self.get_field_json(field))
 
     def get_field_value(self, field):
         """
