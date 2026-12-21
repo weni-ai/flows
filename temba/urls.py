@@ -1,7 +1,7 @@
 from django.conf import settings
-from django.conf.urls import include, url
 from django.conf.urls.static import static
 from django.contrib.auth.models import AnonymousUser, User
+from django.urls import include, path, re_path
 from django.views.generic import RedirectView
 from django.views.i18n import JavaScriptCatalog
 from django.views.static import serve
@@ -15,53 +15,53 @@ from temba.utils.analytics import init_analytics
 from .views import WeniRedirect
 
 urlpatterns = [
-    url(r"^", include("temba.airtime.urls")),
-    url(r"^", include("temba.api.urls")),
-    url(r"^", include("temba.apks.urls")),
-    url(r"^", include("temba.archives.urls")),
-    url(r"^", include("temba.campaigns.urls")),
-    url(r"^", include("temba.channels.urls")),
-    url(r"^", include("temba.classifiers.urls")),
-    url(r"^", include("temba.contacts.urls")),
-    url(r"^", include("temba.dashboard.urls")),
-    url(r"^", include("temba.flows.urls")),
-    url(r"^", include("temba.globals.urls")),
-    url(r"^", include("temba.ivr.urls")),
-    url(r"^", include("temba.locations.urls")),
-    url(r"^", include("temba.msgs.urls")),
-    url(r"^", include("temba.notifications.urls")),
-    url(r"^", include("temba.policies.urls")),
-    url(r"^", include("temba.public.urls")),
-    url(r"^", include("temba.request_logs.urls")),
-    url(r"^", include("temba.schedules.urls")),
-    url(r"^", include("temba.tickets.urls")),
-    url(r"^", include("temba.triggers.urls")),
-    url(r"^", include("temba.orgs.urls")),
-    url(r"^", include("temba.externals.urls")),
-    url(r"^", include("temba.wpp_products.urls")),
-    url(r"^", include("temba.wpp_flows.urls")),
-    url(r"^", include("temba.templates.urls")),
-    url(r"^", include("temba.conversion_events.urls")),
-    url(r"^relayers/relayer/sync/(\d+)/$", sync, {}, "sync"),
-    url(r"^relayers/relayer/register/$", register, {}, "register"),
-    url(r"users/user/forget/", RedirectView.as_view(pattern_name="orgs.user_forget", permanent=True)),
-    url(r"^users/", include("smartmin.users.urls")),
-    url(r"^imports/", include("smartmin.csv_imports.urls")),
-    url(r"^assets/", include("temba.assets.urls")),
-    url(r"^jsi18n/$", JavaScriptCatalog.as_view(domain="django"), name="django.views.i18n.javascript_catalog"),
-    url(r"^redirect/", WeniRedirect.as_view(), {}, "weni.redirect"),
-    url(r"^api/prometheus/metrics$", metrics_view, name="metrics_view"),
+    path("", include("temba.airtime.urls")),
+    path("", include("temba.api.urls")),
+    path("", include("temba.apks.urls")),
+    path("", include("temba.archives.urls")),
+    path("", include("temba.campaigns.urls")),
+    path("", include("temba.channels.urls")),
+    path("", include("temba.classifiers.urls")),
+    path("", include("temba.contacts.urls")),
+    path("", include("temba.dashboard.urls")),
+    path("", include("temba.flows.urls")),
+    path("", include("temba.globals.urls")),
+    path("", include("temba.ivr.urls")),
+    path("", include("temba.locations.urls")),
+    path("", include("temba.msgs.urls")),
+    path("", include("temba.notifications.urls")),
+    path("", include("temba.policies.urls")),
+    path("", include("temba.public.urls")),
+    path("", include("temba.request_logs.urls")),
+    path("", include("temba.schedules.urls")),
+    path("", include("temba.tickets.urls")),
+    path("", include("temba.triggers.urls")),
+    path("", include("temba.orgs.urls")),
+    path("", include("temba.externals.urls")),
+    path("", include("temba.wpp_products.urls")),
+    path("", include("temba.wpp_flows.urls")),
+    path("", include("temba.templates.urls")),
+    path("", include("temba.conversion_events.urls")),
+    re_path(r"^relayers/relayer/sync/(\d+)/$", sync, {}, "sync"),
+    path("relayers/relayer/register/", register, {}, "register"),
+    re_path(r"users/user/forget/", RedirectView.as_view(pattern_name="orgs.user_forget", permanent=True)),
+    path("users/", include("smartmin.users.urls")),
+    path("imports/", include("smartmin.csv_imports.urls")),
+    path("assets/", include("temba.assets.urls")),
+    path("jsi18n/", JavaScriptCatalog.as_view(domain="django"), name="django.views.i18n.javascript_catalog"),
+    re_path(r"^redirect/", WeniRedirect.as_view(), {}, "weni.redirect"),
+    path("api/prometheus/metrics", metrics_view, name="metrics_view"),
 ]
 
 
 if settings.DEBUG:
     urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
 else:
-    urlpatterns.append(url(r"^sitestatic/(?P<path>.*)$", serve, {"document_root": settings.STATIC_ROOT}))
+    urlpatterns.append(re_path(r"^sitestatic/(?P<path>.*)$", serve, {"document_root": settings.STATIC_ROOT}))
 
 # import any additional urls
 for app in settings.APP_URLS:  # pragma: needs cover
-    urlpatterns.append(url(r"^", include(app)))
+    urlpatterns.append(path("", include(app)))
 
 # initialize our analytics (the signal below will initialize each worker)
 init_analytics()
