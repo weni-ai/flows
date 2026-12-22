@@ -1,5 +1,6 @@
 3.116.0
 ----------
+* feat: accept optional `gmail_api_enabled` boolean flag on the generic email channel claim
 * feat: add WASellerRoomPending model, ticket attendance index, and database migrations- #946
 
 3.115.5
