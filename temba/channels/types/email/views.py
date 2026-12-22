@@ -15,6 +15,9 @@ from ...models import Channel
 from ...views import ClaimViewMixin
 from . import outlook
 
+GMAIL_API_ENABLED_TRUE = "true"
+GMAIL_API_ENABLED_FALSE = "false"
+
 
 class ClaimView(ClaimViewMixin, SmartFormView):
     class Form(ClaimViewMixin.Form):
@@ -26,6 +29,18 @@ class ClaimView(ClaimViewMixin, SmartFormView):
         imap_port = forms.IntegerField(label=_("imap_port"), required=False)
         access_token = forms.CharField(label=_("access_token"), required=False)
         refresh_token = forms.CharField(label=_("refresh_token"), required=False)
+        gmail_api_enabled = forms.ChoiceField(
+            label="gmail_api_enabled",
+            choices=(
+                (GMAIL_API_ENABLED_TRUE, GMAIL_API_ENABLED_TRUE),
+                (GMAIL_API_ENABLED_FALSE, GMAIL_API_ENABLED_FALSE),
+            ),
+            initial=GMAIL_API_ENABLED_FALSE,
+            required=False,
+        )
+
+        def clean_gmail_api_enabled(self):
+            return self.cleaned_data["gmail_api_enabled"] == GMAIL_API_ENABLED_TRUE
 
     form_class = Form
 

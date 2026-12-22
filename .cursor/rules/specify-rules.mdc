@@ -5,5 +5,5 @@ alwaysApply: true
 <!-- SPECKIT START -->
 For additional context about technologies to be used, project structure,
 shell commands, and other important information, read the current plan
-at specs/026-django-upgrade-stage0-removed-apis/plan.md
+at specs/028-email-gmail-api-flag/plan.md
 <!-- SPECKIT END -->
