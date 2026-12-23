@@ -38,7 +38,7 @@ https://login.microsoftonline.com/common/oauth2/v2.0/authorize
 | `state` missing or not the stored attempt | The form, telling the admin to start the login again |
 | Any other `error` | The form, showing `error_description`, with no channel |
 
-The generic claim POST body is unchanged: `username`, `password`, `smtp_host`, `smtp_port`, `imap_host`, `imap_port`, `access_token`, `refresh_token`. Connect Outlook does not submit that form.
+The generic claim POST body accepts `username`, `password`, `smtp_host`, `smtp_port`, `imap_host`, `imap_port`, `access_token`, `refresh_token`, and optional `gmail_api_enabled` (`"true"` or `"false"`, also accepted as `"True"` or `"False"`, defaulting to `False`). Connect Outlook does not submit that form.
 
 ## Token exchange (Flows → Microsoft)
 

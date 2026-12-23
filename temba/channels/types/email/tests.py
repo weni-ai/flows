@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import jwt
 import requests
 from cryptography.hazmat.primitives.asymmetric import rsa
+from weni.internal.channel.serializers import CreateChannelSerializer
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -103,10 +104,188 @@ class EmailTypeTest(TembaTest):
                 "loc": "",
                 "access_token": "token",
                 "refresh_token": "refresh_token",
+                "gmail_api_enabled": False,
                 "callback_domain": settings.HOSTNAME,
             },
             channel.config,
         )
+
+    def test_claim_gmail_api_enabled_true(self):
+        claim_url = reverse("channels.types.email.claim")
+        self.login(self.admin)
+
+        response = self.client.post(
+            claim_url,
+            {
+                "username": "gmail-true@gmail.com",
+                "access_token": "token",
+                "refresh_token": "refresh_token",
+                "gmail_api_enabled": "true",
+            },
+            follow=True,
+        )
+        self.assertEqual(200, response.status_code)
+
+        channel = Channel.objects.get(channel_type="EM", address="gmail-true@gmail.com")
+        self.assertIs(True, channel.config["gmail_api_enabled"])
+
+    def test_claim_gmail_api_enabled_false(self):
+        claim_url = reverse("channels.types.email.claim")
+        self.login(self.admin)
+
+        response = self.client.post(
+            claim_url,
+            {
+                "username": "gmail-false@gmail.com",
+                "access_token": "token",
+                "refresh_token": "refresh_token",
+                "gmail_api_enabled": "false",
+            },
+            follow=True,
+        )
+        self.assertEqual(200, response.status_code)
+
+        channel = Channel.objects.get(channel_type="EM", address="gmail-false@gmail.com")
+        self.assertIs(False, channel.config["gmail_api_enabled"])
+
+    def test_claim_accepts_json_booleans_for_gmail_api_enabled(self):
+        # the internal channel API form-encodes its JSON data, so true arrives here as "True"
+        claim_url = reverse("channels.types.email.claim")
+        self.login(self.admin)
+
+        for value in (True, False):
+            with self.subTest(value=value):
+                address = f"json-{value}@gmail.com"
+                response = self.client.post(claim_url, {"username": address, "gmail_api_enabled": value})
+                self.assertEqual(302, response.status_code)
+
+                channel = Channel.objects.get(channel_type="EM", address=address)
+                self.assertIs(value, channel.config["gmail_api_enabled"])
+
+    def test_internal_api_claim_accepts_json_boolean(self):
+        data = {"username": "internal@gmail.com", "gmail_api_enabled": True}
+        url, errors = CreateChannelSerializer().create_channel(
+            self.admin, self.org, data, Channel.get_type_from_code("EM")
+        )
+        self.assertIsNone(errors)
+
+        channel = Channel.objects.get(channel_type="EM", address="internal@gmail.com")
+        self.assertEqual(reverse("channels.channel_read", args=[channel.uuid]), url)
+        self.assertIs(True, channel.config["gmail_api_enabled"])
+
+    def test_claim_rejects_other_gmail_api_enabled_values(self):
+        claim_url = reverse("channels.types.email.claim")
+        self.login(self.admin)
+
+        for value in ("yes", "1", "0", "on", "TRUE", "FALSE"):
+            with self.subTest(value=value):
+                response = self.client.post(
+                    claim_url,
+                    {
+                        "username": "invalid@gmail.com",
+                        "gmail_api_enabled": value,
+                    },
+                )
+                self.assertEqual(200, response.status_code)
+                self.assertIn("gmail_api_enabled", response.context["form"].errors)
+                self.assertFalse(Channel.objects.filter(channel_type="EM").exists())
+
+    def test_claim_rejection_logs_field_names_only(self):
+        self.login(self.admin)
+
+        with self.assertLogs("temba.channels.types.email.views", level="WARNING") as logs:
+            response = self.client.post(
+                reverse("channels.types.email.claim"),
+                {
+                    "username": "private@gmail.com",
+                    "password": "secret-password",
+                    "smtp_port": "secret-port",
+                    "access_token": "secret-access",
+                    "refresh_token": "secret-refresh",
+                    "gmail_api_enabled": "secret-flag",
+                },
+                HTTP_X_REQUEST_ID="req-1",
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertFalse(Channel.objects.filter(channel_type="EM").exists())
+        self.assertEqual(
+            [
+                f"email claim rejected org_id={self.org.id} user_id={self.admin.id} "
+                "correlation_id=req-1 fields=gmail_api_enabled,smtp_port"
+            ],
+            [record.getMessage() for record in logs.records],
+        )
+
+    def test_internal_api_claim_rejection_is_logged(self):
+        data = {"username": "internal@gmail.com", "gmail_api_enabled": "yes"}
+
+        with self.assertLogs("temba.channels.types.email.views", level="WARNING") as logs:
+            url, errors = CreateChannelSerializer().create_channel(
+                self.admin, self.org, data, Channel.get_type_from_code("EM")
+            )
+
+        self.assertIsNone(url)
+        self.assertEqual(["gmail_api_enabled"], list(errors))
+        self.assertEqual(
+            [
+                f"email claim rejected org_id={self.org.id} user_id={self.admin.id} "
+                "correlation_id=None fields=gmail_api_enabled"
+            ],
+            [record.getMessage() for record in logs.records],
+        )
+
+    def test_claim_does_not_change_existing_channels(self):
+        existing_config = {
+            "username": "existing@gmail.com",
+            "password": "secret",
+            "smtp_host": "smtp.gmail.com",
+            "smtp_port": 587,
+            "imap_host": "imap.gmail.com",
+            "imap_port": 993,
+            "loc": "",
+            "callback_domain": settings.HOSTNAME,
+        }
+        existing = Channel.create(
+            self.org,
+            self.admin,
+            None,
+            "EM",
+            name="existing@gmail.com",
+            address="existing@gmail.com",
+            config=existing_config.copy(),
+        )
+
+        claim_url = reverse("channels.types.email.claim")
+        self.login(self.admin)
+
+        response = self.client.post(
+            claim_url,
+            {
+                "username": "new@gmail.com",
+                "gmail_api_enabled": "true",
+            },
+            follow=True,
+        )
+        self.assertEqual(200, response.status_code)
+
+        existing.refresh_from_db()
+        self.assertEqual(existing_config, existing.config)
+        self.assertNotIn("gmail_api_enabled", existing.config)
+
+    def test_claim_refused_without_channel_claim(self):
+        claim_url = reverse("channels.types.email.claim")
+        self.login(self.user)
+
+        response = self.client.post(
+            claim_url,
+            {
+                "username": "viewer@gmail.com",
+                "gmail_api_enabled": "true",
+            },
+        )
+        self.assertLoginRedirect(response, claim_url)
+        self.assertFalse(Channel.objects.filter(channel_type="EM").exists())
 
     def test_outlook_attempt_is_one_time(self):
         with patch("temba.channels.types.email.outlook.cache.set", wraps=cache.set) as cache_set:
