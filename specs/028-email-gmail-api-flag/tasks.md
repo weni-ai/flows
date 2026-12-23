@@ -83,6 +83,7 @@
 - [X] T010 [P] Add a `feat:` bullet describing optional `gmail_api_enabled` on the generic email claim under the shipping version in `WENI-CHANGELOG.md`
 - [X] T011 [P] Update the generic email claim POST body description to include `gmail_api_enabled` in `specs/013-outlook-email-consent/contracts/outlook-email-channel.md`
 - [X] T012 Run the full `channels` CI test group (`poetry run coverage run manage.py test temba.channels --keepdb --noinput`) and static/migration checks (`./code_check.py`) per `specs/028-email-gmail-api-flag/quickstart.md`
+- [X] T013 Accept form-encoded JSON booleans (`True`, `False`) from `POST /api/v2/internals/channel/` in `temba/channels/types/email/views.py`, with regression tests in `temba/channels/types/email/tests.py` (AC-4, AC-8). Supersedes the `True` rejection in T006
 
 ---
 

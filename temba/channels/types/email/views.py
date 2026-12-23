@@ -18,6 +18,15 @@ from . import outlook
 GMAIL_API_ENABLED_TRUE = "true"
 GMAIL_API_ENABLED_FALSE = "false"
 
+# the internal channel API form-encodes its JSON data, which turns booleans into these strings
+GMAIL_API_ENABLED_JSON_BOOLEANS = {"True": GMAIL_API_ENABLED_TRUE, "False": GMAIL_API_ENABLED_FALSE}
+
+
+class GmailApiEnabledField(forms.ChoiceField):
+    def to_python(self, value):
+        value = super().to_python(value)
+        return GMAIL_API_ENABLED_JSON_BOOLEANS.get(value, value)
+
 
 class ClaimView(ClaimViewMixin, SmartFormView):
     class Form(ClaimViewMixin.Form):
@@ -29,7 +38,7 @@ class ClaimView(ClaimViewMixin, SmartFormView):
         imap_port = forms.IntegerField(label=_("imap_port"), required=False)
         access_token = forms.CharField(label=_("access_token"), required=False)
         refresh_token = forms.CharField(label=_("refresh_token"), required=False)
-        gmail_api_enabled = forms.ChoiceField(
+        gmail_api_enabled = GmailApiEnabledField(
             label="gmail_api_enabled",
             choices=(
                 (GMAIL_API_ENABLED_TRUE, GMAIL_API_ENABLED_TRUE),

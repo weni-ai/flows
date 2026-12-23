@@ -22,12 +22,14 @@ All fields are optional. Undeclared form keys are discarded silently without err
 | `imap_port` | integer | valid int or blank | int if provided (existing) |
 | `access_token` | string | any | string (existing) |
 | `refresh_token` | string | any | string (existing) |
-| `gmail_api_enabled` | string (`ChoiceField`) | `"true"`, `"false"`, or omitted/blank (`""`) | boolean `True` if `"true"`, else `False` |
+| `gmail_api_enabled` | string (`ChoiceField`) | `"true"`, `"false"`, `"True"`, `"False"`, or omitted/blank (`""`) | boolean `True` if `"true"` or `"True"`, else `False` |
+
+`POST /api/v2/internals/channel/` (`weni-rp-apps`) submits its JSON `data` through this form. A JSON `true` or `false` arrives as `"True"` or `"False"`. That endpoint returns a form error as HTTP `400` with `{"errors": {...}}`.
 
 ### Responses
 
 - **Valid POST**: Creates one `EM` `Channel` in the caller's org and redirects to the channel read/success URL (existing `SmartFormView` behavior).
-- **Invalid `gmail_api_enabled` value** (anything other than exact lowercase `"true"`, `"false"`, or blank/omitted — e.g. `"yes"`, `"1"`, `"True"`, `"TRUE"`, `"on"`):
+- **Invalid `gmail_api_enabled` value** (anything other than exact `"true"`, `"false"`, `"True"`, `"False"`, or blank/omitted — e.g. `"yes"`, `"1"`, `"TRUE"`, `"on"`):
   - Returns HTTP `200` re-rendering the claim form with a validation error on `gmail_api_enabled`.
   - Creates no `Channel`.
 - **Unauthorized POST** (user without `channels.channel_claim` on the org):

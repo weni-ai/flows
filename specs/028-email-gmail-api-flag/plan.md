@@ -6,6 +6,8 @@
 
 ## Summary
 
+> Amended 2026-12-23: `"True"` and `"False"` are also accepted, because the internal channel API form-encodes JSON booleans. See D-3 and AC-8 in `spec.md`.
+
 Add an optional `gmail_api_enabled` field to `ClaimView.Form` in `temba/channels/types/email/views.py` using a `forms.ChoiceField` restricted to exact lowercase `"true"` and `"false"` (named constants), with `clean_gmail_api_enabled` converting `"true"` → `True` and `"false"` or blank/omitted → `False`. `ClaimView.form_valid` remains unchanged and stores the boolean in `Channel.config["gmail_api_enabled"]`. Existing channels and the Outlook consent flow are untouched. Regression tests in `temba/channels/types/email/tests.py` cover all acceptance criteria (AC-1 through AC-7) through the real `channels.types.email.claim` POST endpoint.
 
 ## Technical Context

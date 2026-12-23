@@ -20,10 +20,11 @@
   - AC-1: A claim POST with `gmail_api_enabled=true` creates one `EM` channel whose `config["gmail_api_enabled"]` is the boolean `True`.
   - AC-2: A claim POST with `gmail_api_enabled=false` creates one `EM` channel whose `config["gmail_api_enabled"]` is the boolean `False`.
   - AC-3: A claim POST without `gmail_api_enabled` creates one `EM` channel whose `config["gmail_api_enabled"]` is the boolean `False`.
-  - AC-4: A claim POST with any value other than `true` or `false` (for example `yes`, `1`, `True`, `on`) returns the claim form again with a validation error on `gmail_api_enabled`, and creates no `EM` channel.
+  - AC-4: A claim POST with any value other than `true`, `false`, or their form-encoded JSON boolean forms `True` and `False` (for example `yes`, `1`, `on`, `TRUE`) returns the claim form again with a validation error on `gmail_api_enabled`, and creates no `EM` channel.
   - AC-5: The existing claim fields (`username`, `password`, `smtp_host`, `smtp_port`, `imap_host`, `imap_port`, `access_token`, `refresh_token`) are saved exactly as today, and the Outlook flow (`outlook_start`, `outlook_callback`) creates and updates channels with the same configuration keys as today, with no `gmail_api_enabled` key added.
   - AC-6: Claiming a channel does not change any existing channel. A pre-existing `EM` channel keeps its configuration byte-for-byte.
   - AC-7: A user without `channels.channel_claim` on the org who posts `gmail_api_enabled=true` to the claim is refused and no channel is created.
+  - AC-8: `POST /api/v2/internals/channel/` with a JSON boolean `gmail_api_enabled` in `data` creates one `EM` channel that stores the same boolean.
 
 ## Scope in This Repository
 
@@ -60,15 +61,16 @@
 **Flow through this service**:
 
 1. The admin POSTs the claim form. `OrgPermsMixin` checks `channels.channel_claim` on the request user's org (existing behavior).
-2. Django form validation runs `gmail_api_enabled` as a `ChoiceField` with choices `true` and `false`, `required=False`.
+2. Django form validation runs `gmail_api_enabled` as a `ChoiceField` subclass with choices `true` and `false`, `required=False`. Its `to_python` maps `True` and `False` to those choices before validation.
 3. `clean_gmail_api_enabled` converts the cleaned string to a boolean: `"true"` becomes `True`, and `"false"` or an empty value becomes `False`.
 4. `form_valid` saves `config` as today. A `False` value is kept because the existing filter removes only `None`.
-5. Values outside `true` / `false` never reach `clean_gmail_api_enabled`. The form is invalid, `form_invalid` re-renders the page with status 200, and `Channel.create` is not called.
+5. Values outside `true` / `false` / `True` / `False` never reach `clean_gmail_api_enabled`. The form is invalid, `form_invalid` re-renders the page with status 200, and `Channel.create` is not called.
 
 **Implementation shape**:
 
 - Two named constants in `temba/channels/types/email/views.py`: `GMAIL_API_ENABLED_TRUE = "true"` and `GMAIL_API_ENABLED_FALSE = "false"`. The wire values carry domain meaning, so they are named (Principle XV).
-- `gmail_api_enabled = forms.ChoiceField(choices=((GMAIL_API_ENABLED_TRUE, GMAIL_API_ENABLED_TRUE), (GMAIL_API_ENABLED_FALSE, GMAIL_API_ENABLED_FALSE)), initial=GMAIL_API_ENABLED_FALSE, required=False, label="gmail_api_enabled")`.
+- `GmailApiEnabledField(forms.ChoiceField)` maps `"True"` and `"False"` to the two constants in `to_python`, so the advertised choices stay `true` and `false`.
+- `gmail_api_enabled = GmailApiEnabledField(choices=((GMAIL_API_ENABLED_TRUE, GMAIL_API_ENABLED_TRUE), (GMAIL_API_ENABLED_FALSE, GMAIL_API_ENABLED_FALSE)), initial=GMAIL_API_ENABLED_FALSE, required=False, label="gmail_api_enabled")`.
 - `clean_gmail_api_enabled(self)` returns `self.cleaned_data["gmail_api_enabled"] == GMAIL_API_ENABLED_TRUE`.
 
 **Alternatives rejected**:
@@ -78,13 +80,14 @@
 - A free `CharField` with a manual check in `form_valid`: moves validation out of the form boundary and duplicates it (Principles IX and XIX).
 - Storing the string `"true"` or `"false"`: the request requires a boolean in the configuration.
 - Adding `gmail_api_enabled` to the Outlook `_channel_config`: the request says the Outlook flow is not affected. Outlook channels will not carry the key. Consumers treat absence as `false` (see Contracts).
-- Case-insensitive matching (`True`, `TRUE`): the request says "only the values `true` or `false`". Exact lowercase is the simpler and stricter reading (see Implementation Decisions).
+- Case-insensitive matching (`TRUE`, `tRuE`): only the two exact strings produced by form-encoding a JSON boolean are needed (see D-3).
+- Adding `True` and `False` to `choices`: the select and the internal form description would then show four options.
 
 ## Contracts
 
 **Changed public interface 1: generic email claim POST body** (`channels.types.email.claim`, POST).
 
-- Adds one optional field, `gmail_api_enabled`, with values `true` or `false`. Blank or absent means `false`. Any other value is a form error.
+- Adds one optional field, `gmail_api_enabled`, with values `true` or `false`. Blank or absent means `false`. `True` and `False` are accepted as form-encoded JSON booleans. Any other value is a form error.
 - SemVer impact: MINOR (additive).
 - Backward compatible: yes. Requests that do not send the field behave as before, except that the channel now stores `false`.
 
@@ -134,10 +137,11 @@ All tests go through the real entry point (`self.client.post(reverse("channels.t
 | AC-1 | `test_claim_gmail_api_enabled_true` (new) | fails: no key saved | passes |
 | AC-2 | `test_claim_gmail_api_enabled_false` (new) | fails: no key saved | passes |
 | AC-3 | `test_claim` (existing, expected config gains `"gmail_api_enabled": False`) | fails: the expected dict has the new key | passes |
-| AC-4 | `test_claim_rejects_other_gmail_api_enabled_values` (new): values `yes`, `1`, `True`, `on`, `TRUE` | fails: accepted and dropped | passes: status 200, form error on the field, no `EM` channel |
+| AC-4 | `test_claim_rejects_other_gmail_api_enabled_values` (new): values `yes`, `1`, `0`, `on`, `TRUE`, `FALSE` | fails: accepted and dropped | passes: status 200, form error on the field, no `EM` channel |
 | AC-5 | `test_claim` (existing fields), plus the existing Outlook tests `test_outlook_consent_creates_channel_for_work_and_outlook_com`, `test_outlook_personal_account_reads_mailbox_from_id_token`, `test_outlook_replaces_tokens_when_reconnect_is_needed`, which assert exact Outlook config | pass | pass without edits |
 | AC-6 | `test_claim_does_not_change_existing_channels` (new): creates an `EM` channel with the current config, claims another channel, reloads the first, and asserts its config is equal to the original | passes | passes |
 | AC-7 | `test_claim_refused_without_channel_claim` (new): `self.user` (viewer) posts `gmail_api_enabled=true`; assert `assertLoginRedirect` and no `EM` channel created | passes | passes |
+| AC-8 | `test_internal_api_claim_accepts_json_boolean` and `test_claim_accepts_json_booleans_for_gmail_api_enabled` (new) | fail: `True` and `False` rejected | pass |
 
 The only change to an existing assertion is adding `"gmail_api_enabled": False` to the expected config in `EmailTypeTest.test_claim`, which AC-3 requires. No other existing assertion changes. No test is skipped, and no `# pragma: no cover` is added.
 
@@ -188,7 +192,7 @@ Backend standards: the field adds no locale string (see Implementation Decisions
 
 - **D-1: `ChoiceField`, not `BooleanField` or `NullBooleanField`**: rejects every value outside the two allowed ones with a form error (AC-4). This is the rejection rule of the request.
 - **D-2: blank means `false`**: a blank or absent value is treated as "not provided" and saved as `False` (AC-3). A blank value is what a client sends when it omits the select, so it is not a validation error.
-- **D-3: exact, lowercase match**: `True`, `TRUE`, and `1` are rejected. The request says "only the values `true` or `false`", and a case-insensitive match would be a second, looser contract.
+- **D-3: exact match, plus JSON booleans** (amended 2026-12-23): `POST /api/v2/internals/channel/` (`weni-rp-apps`) form-encodes its JSON `data` into this form, so `true` arrives as `True`. The original lowercase-only rule rejected it with a 400. `True` and `False` are now accepted; `TRUE`, `1`, and other values are still rejected.
 - **D-4: the form's `initial` is `false`**: the browser select shows `false` by default, so a user who does not touch it stores the explicit value `false`.
 - **D-5: the label is the identifier, not a translated string**: `label="gmail_api_enabled"` is a configuration key, not product copy. Wrapping it in `_()` would introduce new `locale/` entries for four languages (Backend Standards) for no user benefit. Flagged for the developer to confirm.
 - **D-6: conversion lives in the form, not in `form_valid`**: the existing `value is not None` filter then keeps `False`, so `form_valid` does not change.
@@ -197,5 +201,5 @@ Backend standards: the field adds no locale string (see Implementation Decisions
 ## Assumptions
 
 - Courier and email-proxy ignore unknown keys in `EM` channel configuration. Not verified in this repository, because the consumers live in other repositories. This must be verified before release.
-- Admin accounts with `channels.channel_claim` are the only users of the claim form. There is no API client for the generic claim body in this repository.
+- Admin accounts with `channels.channel_claim` are the only users of the claim form. Correction, 2026-12-23: the internal channel API in `weni-rp-apps` also submits this form (AC-8).
 - The Gmail API path itself, and the decision of whether an existing channel should switch to it, are later changes. Nothing in this spec migrates existing channels.
