@@ -22,18 +22,18 @@
 | `imap_port` | `int` | No | omitted (`None` filtered out) | Existing field |
 | `access_token` | `str` | No | `""` | Existing field |
 | `refresh_token` | `str` | No | `""` | Existing field |
-| `gmail_api_enabled` | `bool` | No | `False` | **New**. Accepts only wire strings `"true"` or `"false"` (or blank/omitted → `False`). Stored as JSON boolean `true` or `false`. |
+| `gmail_api_enabled` | `bool` | No | `False` | **New**. Accepts only wire strings `"true"`, `"false"`, and form-encoded JSON booleans `"True"`, `"False"` (or blank/omitted → `False`). Stored as JSON boolean `true` or `false`. |
 | `loc` | `str` | N/A (system) | `""` | Existing system-added key |
 | `callback_domain` | `str` | N/A (system) | `settings.HOSTNAME` | Existing system-added key (`Channel.CONFIG_CALLBACK_DOMAIN`) |
 
 ### Validation Rules (`ClaimView.Form`)
 
 - Allowed POST values for `gmail_api_enabled`:
-  - `"true"` → stored as boolean `True`
-  - `"false"` → stored as boolean `False`
+  - `"true"` or `"True"` → stored as boolean `True`
+  - `"false"` or `"False"` → stored as boolean `False`
   - omitted or `""` → stored as boolean `False`
 - Rejected POST values:
-  - Any other string (e.g., `"yes"`, `"1"`, `"0"`, `"True"`, `"TRUE"`, `"on"`, `"false "`) → form validation error on `gmail_api_enabled`; `Channel.create` is not called.
+  - Any other string (e.g., `"yes"`, `"1"`, `"0"`, `"TRUE"`, `"on"`, `"false "`) → form validation error on `gmail_api_enabled`; `Channel.create` is not called.
 - Undeclared POST keys:
   - Ignored silently without error (existing Django form behavior).
 

@@ -1,3 +1,5 @@
+import logging
+
 from smartmin.views import SmartFormView, SmartView
 
 from django import forms
@@ -15,8 +17,19 @@ from ...models import Channel
 from ...views import ClaimViewMixin
 from . import outlook
 
+logger = logging.getLogger(__name__)
+
 GMAIL_API_ENABLED_TRUE = "true"
 GMAIL_API_ENABLED_FALSE = "false"
+
+# the internal channel API form-encodes its JSON data, which turns booleans into these strings
+GMAIL_API_ENABLED_JSON_BOOLEANS = {"True": GMAIL_API_ENABLED_TRUE, "False": GMAIL_API_ENABLED_FALSE}
+
+
+class GmailApiEnabledField(forms.ChoiceField):
+    def to_python(self, value):
+        value = super().to_python(value)
+        return GMAIL_API_ENABLED_JSON_BOOLEANS.get(value, value)
 
 
 class ClaimView(ClaimViewMixin, SmartFormView):
@@ -29,7 +42,7 @@ class ClaimView(ClaimViewMixin, SmartFormView):
         imap_port = forms.IntegerField(label=_("imap_port"), required=False)
         access_token = forms.CharField(label=_("access_token"), required=False)
         refresh_token = forms.CharField(label=_("refresh_token"), required=False)
-        gmail_api_enabled = forms.ChoiceField(
+        gmail_api_enabled = GmailApiEnabledField(
             label="gmail_api_enabled",
             choices=(
                 (GMAIL_API_ENABLED_TRUE, GMAIL_API_ENABLED_TRUE),
@@ -62,6 +75,17 @@ class ClaimView(ClaimViewMixin, SmartFormView):
         )
 
         return super().form_valid(form)
+
+    def form_invalid(self, form):
+        # only field names: error messages can echo submitted values, and this form carries credentials
+        logger.warning(
+            "email claim rejected org_id=%s user_id=%s correlation_id=%s fields=%s",
+            self.request.user.get_org().id,
+            self.request.user.id,
+            outlook.correlation_identifier(self.request),
+            ",".join(sorted(form.errors)),
+        )
+        return super().form_invalid(form)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)

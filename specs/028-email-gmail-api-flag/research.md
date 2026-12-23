@@ -6,6 +6,8 @@ All technical unknowns from the specification are resolved below based on direct
 
 ## R-1: Form field type and boundary validation
 
+> Amended 2026-12-23: `"True"` and `"False"` are also accepted, because the internal channel API form-encodes JSON booleans. See D-3 in `spec.md`.
+
 - **Decision**: Declare `gmail_api_enabled` on `ClaimView.Form` in `temba/channels/types/email/views.py` as `forms.ChoiceField` with explicit named constants `GMAIL_API_ENABLED_TRUE = "true"` and `GMAIL_API_ENABLED_FALSE = "false"`, `choices=((GMAIL_API_ENABLED_TRUE, GMAIL_API_ENABLED_TRUE), (GMAIL_API_ENABLED_FALSE, GMAIL_API_ENABLED_FALSE))`, `initial=GMAIL_API_ENABLED_FALSE`, `required=False`, `label="gmail_api_enabled"`.
 - **Rationale**:
   - `ChoiceField` validates at the Django form boundary before `clean_gmail_api_enabled` or `form_valid` runs (Principle IX).
