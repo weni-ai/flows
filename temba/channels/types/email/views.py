@@ -1,3 +1,5 @@
+import logging
+
 from smartmin.views import SmartFormView, SmartView
 
 from django import forms
@@ -14,6 +16,8 @@ from temba.orgs.views import OrgPermsMixin
 from ...models import Channel
 from ...views import ClaimViewMixin
 from . import outlook
+
+logger = logging.getLogger(__name__)
 
 GMAIL_API_ENABLED_TRUE = "true"
 GMAIL_API_ENABLED_FALSE = "false"
@@ -71,6 +75,17 @@ class ClaimView(ClaimViewMixin, SmartFormView):
         )
 
         return super().form_valid(form)
+
+    def form_invalid(self, form):
+        # only field names: error messages can echo submitted values, and this form carries credentials
+        logger.warning(
+            "email claim rejected org_id=%s user_id=%s correlation_id=%s fields=%s",
+            self.request.user.get_org().id,
+            self.request.user.id,
+            outlook.correlation_identifier(self.request),
+            ",".join(sorted(form.errors)),
+        )
+        return super().form_invalid(form)
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)

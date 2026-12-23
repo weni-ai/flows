@@ -190,6 +190,51 @@ class EmailTypeTest(TembaTest):
                 self.assertIn("gmail_api_enabled", response.context["form"].errors)
                 self.assertFalse(Channel.objects.filter(channel_type="EM").exists())
 
+    def test_claim_rejection_logs_field_names_only(self):
+        self.login(self.admin)
+
+        with self.assertLogs("temba.channels.types.email.views", level="WARNING") as logs:
+            response = self.client.post(
+                reverse("channels.types.email.claim"),
+                {
+                    "username": "private@gmail.com",
+                    "password": "secret-password",
+                    "smtp_port": "secret-port",
+                    "access_token": "secret-access",
+                    "refresh_token": "secret-refresh",
+                    "gmail_api_enabled": "secret-flag",
+                },
+                HTTP_X_REQUEST_ID="req-1",
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertFalse(Channel.objects.filter(channel_type="EM").exists())
+        self.assertEqual(
+            [
+                f"email claim rejected org_id={self.org.id} user_id={self.admin.id} "
+                "correlation_id=req-1 fields=gmail_api_enabled,smtp_port"
+            ],
+            [record.getMessage() for record in logs.records],
+        )
+
+    def test_internal_api_claim_rejection_is_logged(self):
+        data = {"username": "internal@gmail.com", "gmail_api_enabled": "yes"}
+
+        with self.assertLogs("temba.channels.types.email.views", level="WARNING") as logs:
+            url, errors = CreateChannelSerializer().create_channel(
+                self.admin, self.org, data, Channel.get_type_from_code("EM")
+            )
+
+        self.assertIsNone(url)
+        self.assertEqual(["gmail_api_enabled"], list(errors))
+        self.assertEqual(
+            [
+                f"email claim rejected org_id={self.org.id} user_id={self.admin.id} "
+                "correlation_id=None fields=gmail_api_enabled"
+            ],
+            [record.getMessage() for record in logs.records],
+        )
+
     def test_claim_does_not_change_existing_channels(self):
         existing_config = {
             "username": "existing@gmail.com",

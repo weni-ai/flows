@@ -22,6 +22,7 @@ poetry run coverage run manage.py test temba.channels.types.email --keepdb --noi
 - `test_claim_gmail_api_enabled_false` (AC-2): `gmail_api_enabled=false` stores `False`.
 - `test_claim_rejects_other_gmail_api_enabled_values` (AC-4): `yes`, `1`, `0`, `on`, `TRUE`, `FALSE` return HTTP 200 with a form error on `gmail_api_enabled` and create no `EM` channel.
 - `test_internal_api_claim_accepts_json_boolean` and `test_claim_accepts_json_booleans_for_gmail_api_enabled` (AC-8): JSON booleans are accepted and stored as booleans.
+- `test_claim_rejection_logs_field_names_only` and `test_internal_api_claim_rejection_is_logged` (AC-9): a rejected claim logs field names and opaque ids, never values.
 - Existing Outlook tests (AC-5): pass without modification and without `gmail_api_enabled` in Outlook channel config.
 - `test_claim_does_not_change_existing_channels` (AC-6): pre-existing `EM` channel keeps its config byte-for-byte after a new claim.
 - `test_claim_refused_without_channel_claim` (AC-7): viewer without `channels.channel_claim` posting `gmail_api_enabled=true` receives a login redirect and creates no `EM` channel.

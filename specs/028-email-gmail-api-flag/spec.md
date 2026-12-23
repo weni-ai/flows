@@ -25,6 +25,7 @@
   - AC-6: Claiming a channel does not change any existing channel. A pre-existing `EM` channel keeps its configuration byte-for-byte.
   - AC-7: A user without `channels.channel_claim` on the org who posts `gmail_api_enabled=true` to the claim is refused and no channel is created.
   - AC-8: `POST /api/v2/internals/channel/` with a JSON boolean `gmail_api_enabled` in `data` creates one `EM` channel that stores the same boolean.
+  - AC-9: A claim rejected by form validation writes one warning with the org id, user id, correlation id, and names of the invalid fields. It never contains a submitted value or an error message.
 
 ## Scope in This Repository
 
@@ -112,9 +113,11 @@ Rollout compatibility: the previously deployed version never reads `gmail_api_en
 
 **Observability (Principle III, XIII)**:
 
-- No new log line. A rejected value is expected control flow, handled by the form, so it is not logged as an error.
+- A rejected claim writes one `WARNING` from `ClaimView.form_invalid` (amended 2026-12-23): `email claim rejected org_id=… user_id=… correlation_id=… fields=…`. It applies to every field of the generic email claim.
+- The request body is never logged: it carries `password`, `access_token`, `refresh_token`, and an email address (Principles II and III). Error messages are not logged either, because `ChoiceField` errors echo the submitted value.
+- No Sentry event is sent. A rejected value is expected control flow.
 - The flag is not personal data and is not a Sentry tag.
-- Correlation is the existing request correlation behavior. Nothing is added.
+- `correlation_id` comes from `X-Request-ID` or `X-Correlation-ID`, through the existing `outlook.correlation_identifier`. It is `None` for claims made through the internal channel API, because `weni-rp-apps` builds a new request without those headers.
 
 **Failure handling (Principle X, XI)**:
 
@@ -142,6 +145,7 @@ All tests go through the real entry point (`self.client.post(reverse("channels.t
 | AC-6 | `test_claim_does_not_change_existing_channels` (new): creates an `EM` channel with the current config, claims another channel, reloads the first, and asserts its config is equal to the original | passes | passes |
 | AC-7 | `test_claim_refused_without_channel_claim` (new): `self.user` (viewer) posts `gmail_api_enabled=true`; assert `assertLoginRedirect` and no `EM` channel created | passes | passes |
 | AC-8 | `test_internal_api_claim_accepts_json_boolean` and `test_claim_accepts_json_booleans_for_gmail_api_enabled` (new) | fail: `True` and `False` rejected | pass |
+| AC-9 | `test_claim_rejection_logs_field_names_only` and `test_internal_api_claim_rejection_is_logged` (new) | fail: nothing logged | pass |
 
 The only change to an existing assertion is adding `"gmail_api_enabled": False` to the expected config in `EmailTypeTest.test_claim`, which AC-3 requires. No other existing assertion changes. No test is skipped, and no `# pragma: no cover` is added.
 
@@ -166,7 +170,7 @@ poetry run coverage run manage.py test temba.channels --keepdb --noinput   # the
 |-----------|--------------------------|
 | I. Version Control and Review | One PR, far below 2,000 changed lines. Green `.github/workflows/ci.yml` and a review are required. |
 | II. Security and Secrets | No secret, no dependency. The flag is not a credential. |
-| III. Observability | No new log. No swallowed exception. Rejection is handled as form validation. |
+| III. Observability | One warning per rejected claim, with opaque identifiers and field names only. No swallowed exception. |
 | IV. Versioned Contracts | Two MINOR changes (claim body, `EM` config key), both additive and documented in Contracts. Compatibility with Courier and email-proxy is an assumption to verify. |
 | V. Specification Traceability | Opens with `## Origin Without Product Spec`. Each acceptance criterion maps to a test. |
 | VI. No Silent Divergence | Not applicable: there is no Product Spec. |
@@ -197,6 +201,7 @@ Backend standards: the field adds no locale string (see Implementation Decisions
 - **D-5: the label is the identifier, not a translated string**: `label="gmail_api_enabled"` is a configuration key, not product copy. Wrapping it in `_()` would introduce new `locale/` entries for four languages (Backend Standards) for no user benefit. Flagged for the developer to confirm.
 - **D-6: conversion lives in the form, not in `form_valid`**: the existing `value is not None` filter then keeps `False`, so `form_valid` does not change.
 - **D-7: Outlook is not touched**: `_channel_config` does not get the key. The request requires the Outlook flow to be unaffected. Absence means `false`.
+- **D-8: log rejected claims by field name** (added 2026-12-23): the internal channel API returns a 400 whose reason did not appear in the Flows logs. Field names are enough to locate the problem without exposing credentials or personal data.
 
 ## Assumptions
 

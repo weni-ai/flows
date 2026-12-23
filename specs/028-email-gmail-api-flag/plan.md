@@ -38,7 +38,7 @@ Add an optional `gmail_api_enabled` field to `ClaimView.Form` in `temba/channels
 |------------------|--------------|-------------|----------|
 | I. Version Control & Review (<2,000 lines, PR to `main`, CI green) | PASS | PASS | Branch `028-email-gmail-api-flag`; ~100 lines total diff; CI `channels` group + `./code_check.py` required. |
 | II. Security & Secrets (no secrets, no new deps) | PASS | PASS | Boolean flag only; no credentials, no `pyproject.toml` changes. |
-| III. Observability (no PII, no swallowed errors) | PASS | PASS | Invalid values handled by Django form validation; no new logs or `except` blocks. |
+| III. Observability (no PII, no swallowed errors) | PASS | PASS | Invalid values handled by Django form validation; one warning per rejected claim with opaque ids and field names only (amended 2026-12-23, AC-9); no `except` blocks. |
 | IV. Versioned Contracts (SemVer, backward compat, Courier/email-proxy note) | PASS | PASS | Two MINOR additive contracts documented in `contracts/email-claim.md`; consumer compatibility assumption recorded as release gate. |
 | V. Specification Traceability (origin format, AC → test mapping) | PASS | PASS | `spec.md` opens with `## Origin Without Product Spec`; AC-1..AC-7 each map 1:1 to a flow test. |
 | VI. No Silent Divergence | N/A | N/A | No Product Spec (originated in engineering). |
